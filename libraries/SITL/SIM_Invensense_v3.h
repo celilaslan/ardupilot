@@ -18,7 +18,23 @@ public:
     static const uint8_t INTF_CONFIG0  = 0x4c;
     static const uint8_t FIFO_COUNTH   = 0x2e;
     static const uint8_t FIFO_DATA     = 0x30;
-    // static const uint8_t BANK_SEL      = 0x76;
+    static const uint8_t BANK_SEL      = 0x76;
+};
+
+// registers in user banks 1 and 2 (ICM-40609-D DS-000330 sections 12.2, 12.3)
+class InvensenseV3Bank1Reg : public I2CRegEnum {
+public:
+    static const uint8_t GYRO_CONFIG_STATIC2 = 0x0b;
+    static const uint8_t GYRO_CONFIG_STATIC3 = 0x0c;
+    static const uint8_t GYRO_CONFIG_STATIC4 = 0x0d;
+    static const uint8_t GYRO_CONFIG_STATIC5 = 0x0e;
+};
+
+class InvensenseV3Bank2Reg : public I2CRegEnum {
+public:
+    static const uint8_t ACCEL_CONFIG_STATIC2 = 0x03;
+    static const uint8_t ACCEL_CONFIG_STATIC3 = 0x04;
+    static const uint8_t ACCEL_CONFIG_STATIC4 = 0x05;
 };
 
 class InvensenseV3 : public I2CDevice, protected I2CRegisters_8Bit
@@ -38,6 +54,22 @@ public:
         add_block("FIFO_COUNTH", InvensenseV3DevReg::FIFO_COUNTH, 2, I2CRegisters::RegMode::RDONLY);
 
         add_fifo("FIFO_DATA", InvensenseV3DevReg::FIFO_DATA, I2CRegisters::RegMode::RDONLY);
+
+        // REG_BANK_SEL is accessible from every bank
+        current_bank = 0;
+        add_register("BANK_SEL", InvensenseV3DevReg::BANK_SEL, I2CRegisters::RegMode::RDWR);
+        for (auto &bank : banks) {
+            bank.add_register("BANK_SEL", InvensenseV3DevReg::BANK_SEL, I2CRegisters::RegMode::RDWR);
+        }
+
+        user_bank(1).add_register("GYRO_CONFIG_STATIC2", InvensenseV3Bank1Reg::GYRO_CONFIG_STATIC2, I2CRegisters::RegMode::RDWR);
+        user_bank(1).add_register("GYRO_CONFIG_STATIC3", InvensenseV3Bank1Reg::GYRO_CONFIG_STATIC3, I2CRegisters::RegMode::RDWR);
+        user_bank(1).add_register("GYRO_CONFIG_STATIC4", InvensenseV3Bank1Reg::GYRO_CONFIG_STATIC4, I2CRegisters::RegMode::RDWR);
+        user_bank(1).add_register("GYRO_CONFIG_STATIC5", InvensenseV3Bank1Reg::GYRO_CONFIG_STATIC5, I2CRegisters::RegMode::RDWR);
+
+        user_bank(2).add_register("ACCEL_CONFIG_STATIC2", InvensenseV3Bank2Reg::ACCEL_CONFIG_STATIC2, I2CRegisters::RegMode::RDWR);
+        user_bank(2).add_register("ACCEL_CONFIG_STATIC3", InvensenseV3Bank2Reg::ACCEL_CONFIG_STATIC3, I2CRegisters::RegMode::RDWR);
+        user_bank(2).add_register("ACCEL_CONFIG_STATIC4", InvensenseV3Bank2Reg::ACCEL_CONFIG_STATIC4, I2CRegisters::RegMode::RDWR);
     }
 
     void update(const class Aircraft &aircraft) override;
@@ -47,7 +79,24 @@ public:
     virtual float accel_scale() const = 0;
     float gyro_scale() const { return (0.0174532f / 16.4f); }
 
+protected:
+
+    // register map of one of user banks 1-4; bank 0 is this object's own map
+    class UserBank : public I2CRegisters_8Bit {
+    public:
+        using I2CRegisters::add_register;
+    };
+
+    UserBank &user_bank(uint8_t bank);
+
 private:
+
+    static const uint8_t num_banks = 5;
+    UserBank banks[num_banks-1];
+    uint8_t current_bank;
+
+    // follows a write to REG_BANK_SEL in any bank
+    void select_bank(uint8_t value);
 
     // sets the FIFO_COUNTH block based on the number of samples in FIFO_DATA
     void update_sample_count();

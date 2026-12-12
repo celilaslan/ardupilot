@@ -54,6 +54,14 @@ void SITL::InvensenseV3::assert_register_values()
 
 int SITL::InvensenseV3::rdwr(I2C::i2c_rdwr_ioctl_data *&data)
 {
+    if (current_bank != 0) {
+        // the FIFO and the sample count are in bank 0 only
+        UserBank &bank = user_bank(current_bank);
+        const int ret = bank.rdwr(data);
+        select_bank(bank.get_register(InvensenseV3DevReg::BANK_SEL));
+        return ret;
+    }
+
     const uint8_t addr = data->msgs[0].buf[0];
 
     // see if it is a fifo...
@@ -65,7 +73,34 @@ int SITL::InvensenseV3::rdwr(I2C::i2c_rdwr_ioctl_data *&data)
         return rdwr_block(data);
     }
 
-    return I2CRegisters_8Bit::rdwr(data);
+    const int ret = I2CRegisters_8Bit::rdwr(data);
+    select_bank(get_register(InvensenseV3DevReg::BANK_SEL));
+    return ret;
+}
+
+// the bank changes only after the transfer that wrote REG_BANK_SEL;
+// later bytes of the same transfer still go to the old bank
+void SITL::InvensenseV3::select_bank(uint8_t value)
+{
+    const uint8_t bank = value & 0x07;
+    if (bank >= num_banks) {
+        AP_HAL::panic("BANK_SEL: bank %u is reserved", (unsigned)bank);
+    }
+    current_bank = bank;
+
+    // the selector reads back the same in every bank
+    set_register(InvensenseV3DevReg::BANK_SEL, value);
+    for (auto &b : banks) {
+        b.set_register(InvensenseV3DevReg::BANK_SEL, value);
+    }
+}
+
+SITL::InvensenseV3::UserBank &SITL::InvensenseV3::user_bank(uint8_t bank)
+{
+    if (bank == 0 || bank >= num_banks) {
+        AP_HAL::panic("InvensenseV3: no user bank %u", (unsigned)bank);
+    }
+    return banks[bank-1];
 }
 
 int SITL::InvensenseV3::rdwr_fifo(I2C::i2c_rdwr_ioctl_data *&data)
