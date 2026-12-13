@@ -42,8 +42,9 @@ public:
     int ioctl(uint8_t cs_pin, uint8_t ioctl_number, void *data) {
         return _ioctl(cs_pin, ioctl_number, data);
     }
-    // void _timer_tick(); // in lieu of a thread-per-bus
+    void _timer_tick(); // in lieu of a thread-per-bus
     AP_HAL::Device::PeriodicHandle register_periodic_callback(uint32_t period_usec, AP_HAL::Device::PeriodicCb cb);
+    bool adjust_periodic_callback(AP_HAL::Device::PeriodicHandle h, uint32_t period_usec);
 
     class SPIBus *next;
 
@@ -55,13 +56,21 @@ private:
         AP_HAL::Device::PeriodicCb cb;
         uint32_t period_usec;
         uint64_t next_usec;
-    } *callbacks;
+    } *callbacks = nullptr;
+
+    // only the thread that moves simulated time uses this
+    bool in_timer_tick = false;
+
+    // the bus whose callbacks this thread is running, if any.  It stands
+    // in for the per-bus threads on ChibiOS
+    static thread_local SPIBus *callback_bus;
 
     static uint8_t spi_buscount;
 
 };
 
 uint8_t SPIBus::spi_buscount;
+thread_local SPIBus *SPIBus::callback_bus;
 
 // FIXME: do the whole subdev dance here and get an actual FD to do an ioctl on?
 int SPIBus::_ioctl(uint8_t cs_pin, uint8_t ioctl_number, void *data)
@@ -72,6 +81,11 @@ int SPIBus::_ioctl(uint8_t cs_pin, uint8_t ioctl_number, void *data)
 
 AP_HAL::Device::PeriodicHandle SPIBus::register_periodic_callback(uint32_t period_usec, AP_HAL::Device::PeriodicCb cb)
 {
+    if (period_usec == 0) {
+        // would never leave _timer_tick()
+        return nullptr;
+    }
+
     // mostly swiped from ChibiOS:
     SPIBus::callback_info *callback = NEW_NOTHROW SPIBus::callback_info;
     if (callback == nullptr) {
@@ -87,17 +101,53 @@ AP_HAL::Device::PeriodicHandle SPIBus::register_periodic_callback(uint32_t perio
     return callback;
 }
 
-// void SPIBus::_timer_tick()
-// {
-//     const uint64_t now = AP_HAL::micros64();
-//     for (struct callback_info *ci = callbacks; ci != nullptr; ci = ci->next) {
-//         if (ci->next_usec < now) {
-//             WITH_SEMAPHORE(sem);
-//             ci->cb();
-//             ci->next_usec += ci->period_usec;
-//         }
-//     }
-// }
+// same deadline rules as bus_thread() and adjust_timer() in
+// AP_HAL_ChibiOS/Device.cpp.  How often a callback really runs also
+// depends on the simulation step, as time only moves in steps
+void SPIBus::_timer_tick()
+{
+    if (in_timer_tick) {
+        // a callback is letting simulated time pass
+        return;
+    }
+    in_timer_tick = true;
+
+    // a callback that lets time pass can have other buses run inside it
+    SPIBus *outer_bus = callback_bus;
+    callback_bus = this;
+
+    const uint64_t now = AP_HAL::micros64();
+    for (struct callback_info *ci = callbacks; ci != nullptr; ci = ci->next) {
+        if (now >= ci->next_usec) {
+            // missed periods are skipped, not replayed
+            while (now >= ci->next_usec) {
+                ci->next_usec += ci->period_usec;
+            }
+            WITH_SEMAPHORE(sem);
+            ci->cb();
+        }
+    }
+
+    callback_bus = outer_bus;
+    in_timer_tick = false;
+}
+
+bool SPIBus::adjust_periodic_callback(AP_HAL::Device::PeriodicHandle h, uint32_t period_usec)
+{
+    if (callback_bus != this) {
+        // ChibiOS only allows this from the bus thread
+        return false;
+    }
+    if (period_usec == 0) {
+        return false;
+    }
+
+    struct callback_info *ci = static_cast<struct callback_info *>(h);
+    ci->period_usec = period_usec;
+    ci->next_usec = AP_HAL::micros64() + period_usec;
+
+    return true;
+}
 
 /*
  * SPIDeviceManager
@@ -116,12 +166,14 @@ static const struct SPIDriverInfo {
 } spi_devices[] = {
     { 0, },
     { 1, },
+    { 2, },
 };
 
 // name, bus, cs_pin
 SPIDesc SPIDeviceManager::device_table[] = {
     { "ramtron", 0, 0 },
-    { "dataflash", 1, 0}
+    { "dataflash", 1, 0},
+    { "icm40609", 2, 0 },
 };
 
 AP_HAL::SPIDevice *
@@ -164,12 +216,12 @@ SPIDeviceManager::get_device_ptr(const char *name)
     return NEW_NOTHROW SPIDevice(*busp, desc);
 }
 
-// void SPIDeviceManager::_timer_tick()
-// {
-//     for (auto &bus : buses) {
-//         bus._timer_tick();
-//     }
-// }
+void SPIDeviceManager::_timer_tick()
+{
+    for (SPIBus *busp = buses; busp != nullptr; busp = busp->next) {
+        busp->_timer_tick();
+    }
+}
 
 /*
  * SPIDevice
@@ -257,9 +309,34 @@ bool SPIDevice::transfer(const uint8_t *send, uint32_t send_len,
     return true;
 }
 
+bool SPIDevice::transfer_fullduplex(const uint8_t *send, uint8_t *recv, uint32_t len)
+{
+    bus.sem.check_owner();
+
+    // send and receive happen in the same segment, unlike in transfer()
+    struct spi_ioc_transfer msg = { };
+    msg.tx_buf = (uint64_t) send;
+    msg.rx_buf = (uint64_t) recv;
+    msg.len = len;
+
+    const int r = bus.ioctl(device_desc.cs_pin, SPI_TRANSACTION_1LONG, &msg);
+
+    if (r == -1) {
+        hal.console->printf("SPIDevice: error transferring data\n");
+        return false;
+    }
+
+    return true;
+}
+
 AP_HAL::Device::PeriodicHandle SPIDevice::register_periodic_callback(uint32_t period_usec, AP_HAL::Device::PeriodicCb cb)
 {
     return bus.register_periodic_callback(period_usec, cb);
+}
+
+bool SPIDevice::adjust_periodic_callback(AP_HAL::Device::PeriodicHandle h, uint32_t period_usec)
+{
+    return bus.adjust_periodic_callback(h, period_usec);
 }
 
 #endif // HAL_BOARD_SITL

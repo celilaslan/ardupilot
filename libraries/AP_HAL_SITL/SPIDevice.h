@@ -48,18 +48,19 @@ public:
                   uint8_t *recv, uint32_t recv_len) override;
 
     bool transfer_fullduplex(const uint8_t *send, uint8_t *recv,
-                             uint32_t len) override {
-        abort();
-    }
+                             uint32_t len) override;
 
     bool transfer_fullduplex(uint8_t *send_recv, uint32_t len) override {
-        abort();
+        return transfer_fullduplex(send_recv, send_recv, len);
     }
 
     AP_HAL::Semaphore *get_semaphore() override;
 
     AP_HAL::Device::PeriodicHandle register_periodic_callback(
         uint32_t period_usec, AP_HAL::Device::PeriodicCb) override;
+
+    bool adjust_periodic_callback(
+        AP_HAL::Device::PeriodicHandle h, uint32_t period_usec) override;
 
 private:
     SPIBus &bus;
@@ -76,6 +77,8 @@ public:
     SPIDeviceManager();
 
     AP_HAL::SPIDevice *get_device_ptr(const char *name) override;
+
+    void _timer_tick(); // in lieu of a thread-per-bus
 
     static SPIDesc device_table[];
     static SPIBus *buses;
