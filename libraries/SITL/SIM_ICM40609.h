@@ -1,3 +1,5 @@
+#pragma once
+
 #include "SIM_config.h"
 
 #if AP_SIM_ICM40609_ENABLED

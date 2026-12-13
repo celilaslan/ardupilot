@@ -29,8 +29,6 @@ class SPI {
 public:
     SPI() {}
 
-    void init();
-
     // update spi state
     void update(const class Aircraft &aircraft);
 
@@ -54,6 +52,10 @@ public:
     // end "the following"
 
 private:
+    // one-time setup of the simulated device table; see I2C::init()
+    void init();
+    bool initialised = false;
+
     int ioctl_transaction(uint8_t bus, uint8_t cs_pin, uint8_t count, spi_ioc_transfer *data);
 
 };

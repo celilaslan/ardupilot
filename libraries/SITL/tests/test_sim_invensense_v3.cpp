@@ -1,6 +1,7 @@
 #include <AP_gtest.h>
 
 #include <SITL/SIM_ICM40609.h>
+#include <SITL/SIM_ICM40609_SPI.h>
 
 const AP_HAL::HAL& hal = AP_HAL::get_HAL();
 
@@ -41,79 +42,107 @@ static int read_regs(I2CDevice &dev, uint8_t reg, uint8_t *out, uint16_t len)
     return dev.rdwr(data);
 }
 
+// the same over SPI: one segment for a write, two for a read
+static int write_reg(SPIDevice &dev, uint8_t reg, uint8_t value)
+{
+    const uint8_t buf[2] { reg, value };
+    SPI::spi_ioc_transfer segments[1] {};
+    segments[0].tx_buf = (uint64_t)buf;
+    segments[0].len = sizeof(buf);
+    SPI::spi_ioc_transfer *data = segments;
+    return dev.rdwr(1, data);
+}
+
+static int read_regs(SPIDevice &dev, uint8_t reg, uint8_t *out, uint16_t len)
+{
+    const uint8_t address = reg | 0x80;
+    SPI::spi_ioc_transfer segments[2] {};
+    segments[0].tx_buf = (uint64_t)&address;
+    segments[0].len = 1;
+    segments[1].rx_buf = (uint64_t)out;
+    segments[1].len = len;
+    SPI::spi_ioc_transfer *data = segments;
+    return dev.rdwr(2, data);
+}
+
+// the bank model must behave the same on both buses
+template <typename Device>
 class InvensenseV3Banks : public ::testing::Test {
 protected:
     void SetUp() override {
         imu.init();
     }
 
-    SITL::ICM40609 imu{};
+    Device imu{};
 };
 
-TEST_F(InvensenseV3Banks, BankSelReadsZeroAfterReset)
+typedef ::testing::Types<SITL::ICM40609, SITL::ICM40609_SPI> BankDevices;
+TYPED_TEST_SUITE(InvensenseV3Banks, BankDevices);
+
+TYPED_TEST(InvensenseV3Banks, BankSelReadsZeroAfterReset)
 {
     uint8_t value = 0xFF;
-    EXPECT_EQ(read_regs(imu, REG_BANK_SEL, &value, 1), 0);
+    EXPECT_EQ(read_regs(this->imu, REG_BANK_SEL, &value, 1), 0);
     EXPECT_EQ(value, 0x00);
 }
 
-TEST_F(InvensenseV3Banks, BankSelReadableInEveryBank)
+TYPED_TEST(InvensenseV3Banks, BankSelReadableInEveryBank)
 {
     for (uint8_t bank = 0; bank <= 4; bank++) {
-        EXPECT_EQ(write_reg(imu, REG_BANK_SEL, bank), 0);
+        EXPECT_EQ(write_reg(this->imu, REG_BANK_SEL, bank), 0);
         uint8_t value = 0xFF;
-        EXPECT_EQ(read_regs(imu, REG_BANK_SEL, &value, 1), 0);
+        EXPECT_EQ(read_regs(this->imu, REG_BANK_SEL, &value, 1), 0);
         EXPECT_EQ(value, bank);
     }
 }
 
-TEST_F(InvensenseV3Banks, Bank1ResetValue)
+TYPED_TEST(InvensenseV3Banks, Bank1ResetValue)
 {
-    EXPECT_EQ(write_reg(imu, REG_BANK_SEL, 1), 0);
+    EXPECT_EQ(write_reg(this->imu, REG_BANK_SEL, 1), 0);
     uint8_t value = 0xFF;
-    EXPECT_EQ(read_regs(imu, REG_B1_GYRO_CONFIG_STATIC2, &value, 1), 0);
+    EXPECT_EQ(read_regs(this->imu, REG_B1_GYRO_CONFIG_STATIC2, &value, 1), 0);
     EXPECT_EQ(value, 0x03);
 }
 
-TEST_F(InvensenseV3Banks, Bank0DoesNotSeeBank1)
+TYPED_TEST(InvensenseV3Banks, Bank0DoesNotSeeBank1)
 {
-    EXPECT_EQ(write_reg(imu, REG_BANK_SEL, 1), 0);
-    EXPECT_EQ(write_reg(imu, REG_BANK_SEL, 0), 0);
+    EXPECT_EQ(write_reg(this->imu, REG_BANK_SEL, 1), 0);
+    EXPECT_EQ(write_reg(this->imu, REG_BANK_SEL, 0), 0);
     uint8_t value = 0xFF;
-    EXPECT_EQ(read_regs(imu, REG_B1_GYRO_CONFIG_STATIC2, &value, 1), -1);
+    EXPECT_EQ(read_regs(this->imu, REG_B1_GYRO_CONFIG_STATIC2, &value, 1), -1);
 }
 
-TEST_F(InvensenseV3Banks, Bank1WritePersistsAcrossBankSwitch)
+TYPED_TEST(InvensenseV3Banks, Bank1WritePersistsAcrossBankSwitch)
 {
     // 0x06 is the GYRO_AAF_DELT the driver writes for 1 kHz; reset value is 0x3F
-    EXPECT_EQ(write_reg(imu, REG_BANK_SEL, 1), 0);
-    EXPECT_EQ(write_reg(imu, REG_B1_GYRO_CONFIG_STATIC3, 0x06), 0);
-    EXPECT_EQ(write_reg(imu, REG_BANK_SEL, 0), 0);
-    EXPECT_EQ(write_reg(imu, REG_BANK_SEL, 1), 0);
+    EXPECT_EQ(write_reg(this->imu, REG_BANK_SEL, 1), 0);
+    EXPECT_EQ(write_reg(this->imu, REG_B1_GYRO_CONFIG_STATIC3, 0x06), 0);
+    EXPECT_EQ(write_reg(this->imu, REG_BANK_SEL, 0), 0);
+    EXPECT_EQ(write_reg(this->imu, REG_BANK_SEL, 1), 0);
     uint8_t value = 0xFF;
-    EXPECT_EQ(read_regs(imu, REG_B1_GYRO_CONFIG_STATIC3, &value, 1), 0);
+    EXPECT_EQ(read_regs(this->imu, REG_B1_GYRO_CONFIG_STATIC3, &value, 1), 0);
     EXPECT_EQ(value, 0x06);
 }
 
-TEST_F(InvensenseV3Banks, SameAddressDiffersBetweenBanks)
+TYPED_TEST(InvensenseV3Banks, SameAddressDiffersBetweenBanks)
 {
     // 0x03 is ACCEL_CONFIG_STATIC2 in bank 2; in bank 1 it is SENSOR_CONFIG0,
     // which the emulator does not model yet
     uint8_t value = 0xFF;
-    EXPECT_EQ(write_reg(imu, REG_BANK_SEL, 2), 0);
-    EXPECT_EQ(read_regs(imu, REG_B2_ACCEL_CONFIG_STATIC2, &value, 1), 0);
+    EXPECT_EQ(write_reg(this->imu, REG_BANK_SEL, 2), 0);
+    EXPECT_EQ(read_regs(this->imu, REG_B2_ACCEL_CONFIG_STATIC2, &value, 1), 0);
     EXPECT_EQ(value, 0x7F);
-    EXPECT_EQ(write_reg(imu, REG_BANK_SEL, 1), 0);
-    EXPECT_EQ(read_regs(imu, REG_B2_ACCEL_CONFIG_STATIC2, &value, 1), -1);
+    EXPECT_EQ(write_reg(this->imu, REG_BANK_SEL, 1), 0);
+    EXPECT_EQ(read_regs(this->imu, REG_B2_ACCEL_CONFIG_STATIC2, &value, 1), -1);
 }
 
-TEST_F(InvensenseV3Banks, FifoCountOnlyInBank0)
+TYPED_TEST(InvensenseV3Banks, FifoCountOnlyInBank0)
 {
     uint8_t count[2] {};
-    EXPECT_EQ(write_reg(imu, REG_BANK_SEL, 1), 0);
-    EXPECT_EQ(read_regs(imu, REG_FIFO_COUNTH, count, sizeof(count)), -1);
-    EXPECT_EQ(write_reg(imu, REG_BANK_SEL, 0), 0);
-    EXPECT_EQ(read_regs(imu, REG_FIFO_COUNTH, count, sizeof(count)), 0);
+    EXPECT_EQ(write_reg(this->imu, REG_BANK_SEL, 1), 0);
+    EXPECT_EQ(read_regs(this->imu, REG_FIFO_COUNTH, count, sizeof(count)), -1);
+    EXPECT_EQ(write_reg(this->imu, REG_BANK_SEL, 0), 0);
+    EXPECT_EQ(read_regs(this->imu, REG_FIFO_COUNTH, count, sizeof(count)), 0);
 }
 
 #endif  // AP_SIM_ICM40609_ENABLED

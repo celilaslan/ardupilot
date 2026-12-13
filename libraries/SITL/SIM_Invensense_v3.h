@@ -1,3 +1,5 @@
+#pragma once
+
 #include "SIM_I2CDevice.h"
 
 namespace SITL {
