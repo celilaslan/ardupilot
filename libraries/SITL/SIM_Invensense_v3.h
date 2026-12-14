@@ -91,6 +91,8 @@ protected:
 
     UserBank &user_bank(uint8_t bank);
 
+    void rdwr_store_register_value(uint8_t reg, uint8_t value) override;
+
 private:
 
     static const uint8_t num_banks = 5;
@@ -105,18 +107,28 @@ private:
 
     void assert_register_values();
 
+    // put all samples up to the current time into the FIFO, as set by
+    // the power mode, ODR and FIFO registers
+    void take_samples();
+    uint32_t sample_period_ns();
+    bool fifo_stores_samples();
+    uint64_t odr_start_us;   // when the current ODR and power mode were set
+    uint64_t samples_made;   // since then
+
     void add_fifo(const char *name, uint8_t reg, I2CRegisters::RegMode mode);
     bool write_to_fifo(uint8_t fifo, uint8_t *value, uint8_t valuelen);
 
     int rdwr_fifo(I2C::i2c_rdwr_ioctl_data *&data);
-    static const uint8_t fifo_len = 64;
+    // the sensor keeps one packet of this free and has a read cache on
+    // top, which are not modelled (DS-000330 section 6.3)
+    static const uint16_t fifo_len = 2048;
     const char *fifoname[256];
     Bitmask<256> writable_fifos;
     Bitmask<256> readable_fifos;
 
     // 256 pointers-to-malloced-values:
     char *values[256];
-    uint8_t value_lengths[256];
+    uint16_t value_lengths[256];
 
     // swiped from the driver:
     struct PACKED FIFOData {

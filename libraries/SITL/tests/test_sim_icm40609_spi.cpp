@@ -18,10 +18,15 @@ const AP_HAL::HAL& hal = AP_HAL::get_HAL();
 static SITL::SIM sim;
 
 // bank 0 registers from ICM-40609-D datasheet DS-000330 Rev 1.2
+static const uint8_t REG_FIFO_CONFIG = 0x16;
 static const uint8_t REG_FIFO_COUNTH = 0x2E;
+static const uint8_t REG_FIFO_DATA = 0x30;
+static const uint8_t REG_SIGNAL_PATH_RESET = 0x4B;
+static const uint8_t REG_INTF_CONFIG0 = 0x4C;
 static const uint8_t REG_PWR_MGMT0 = 0x4E;
 static const uint8_t REG_GYRO_CONFIG0 = 0x4F;
 static const uint8_t REG_ACCEL_CONFIG0 = 0x50;
+static const uint8_t REG_FIFO_CONFIG1 = 0x5F;
 static const uint8_t REG_WHOAMI = 0x75;
 static const uint8_t REG_BANK_SEL = 0x76;
 static const uint8_t REG_UNUSED = 0x00;
@@ -145,24 +150,352 @@ public:
     }
 };
 
-TEST_F(ICM40609SPI, SimulationStepReachesDevice)
+/*
+  sample production, seen through the bus while the real simulation step
+  runs on a clock that the test controls
+ */
+class ICM40609Samples : public ICM40609SPI {
+protected:
+    static const uint8_t FIFO_FLUSH = 0x02;
+    static const uint8_t ODR_2KHZ = 0x05;
+    static const uint8_t ODR_1KHZ = 0x06;
+    static const uint8_t PACKET_LEN = 16;
+
+    void SetUp() override {
+        ICM40609SPI::SetUp();
+        if (HasFatalFailure()) {
+            return;
+        }
+        if (aircraft == nullptr) {
+            // allocated as SITL does it: the model relies on zeroed memory
+            aircraft = NEW_NOTHROW TestAircraft();
+            ASSERT_NE(aircraft, nullptr);
+        }
+        hal.scheduler->stop_clock(now_us);
+
+        // the device is shared by all tests, so start from a known
+        // state: off, set up as the driver does it, FIFO empty
+        write(REG_BANK_SEL, 0);
+        write(REG_PWR_MGMT0, 0x00);
+        write(REG_FIFO_CONFIG, 0x80);    // stop on full
+        write(REG_FIFO_CONFIG1, 0x07);   // accel, gyro and temperature
+        write(REG_INTF_CONFIG0, 0xC0);   // little endian, count in records
+        write(REG_SIGNAL_PATH_RESET, FIFO_FLUSH);
+        ASSERT_EQ(sample_count(), 0U);
+    }
+
+    void write(uint8_t reg, uint8_t value) {
+        EXPECT_TRUE(dev->write_register(reg, value));
+    }
+
+    uint16_t sample_count() {
+        uint8_t count[2] {};
+        EXPECT_TRUE(dev->read_registers(REG_FIFO_COUNTH, count, sizeof(count)));
+        return count[0] | count[1] << 8;
+    }
+
+    void power_on(uint8_t odr) {
+        write(REG_GYRO_CONFIG0, odr);
+        write(REG_ACCEL_CONFIG0, odr);
+        write(REG_PWR_MGMT0, 0x0F);      // gyro and accel in low noise mode
+        power_on_us = now_us;
+    }
+
+    // one simulation step in the order of SITL_State::_fdm_input_local():
+    // the model with its devices, the new motion, then the clock.  Drivers
+    // run after that, so before the devices have seen the new time
+    void step(uint32_t step_us) {
+        aircraft->update(sitl_input {});
+
+        now_us += step_us;
+        const double accel_scale = GRAVITY_MSS / 1024;
+        const double gyro_scale_dps = degrees(0.0174532f / 16.4f);
+        const uint32_t ms = (now_us - power_on_us) / 1000;
+        sim.state.xAccel = mid_step(raw_value(0, ms)) * accel_scale;
+        sim.state.yAccel = mid_step(raw_value(1, ms)) * accel_scale;
+        sim.state.zAccel = mid_step(raw_value(2, ms)) * accel_scale;
+        sim.state.rollRate = mid_step(raw_value(3, ms)) * gyro_scale_dps;
+        sim.state.pitchRate = mid_step(raw_value(4, ms)) * gyro_scale_dps;
+        sim.state.yawRate = mid_step(raw_value(5, ms)) * gyro_scale_dps;
+        hal.scheduler->stop_clock(now_us);
+    }
+
+    // steps of 250 us, the last one shorter if needed to end on time
+    void run_for(uint32_t duration_us) {
+        while (duration_us > 0) {
+            const uint32_t step_us = MIN(duration_us, 250U);
+            step(step_us);
+            duration_us -= step_us;
+        }
+    }
+
+    // read samples as the driver does: one full duplex transfer, with
+    // the packets behind the address byte
+    void read_samples(uint8_t *packets, uint16_t n) {
+        uint8_t buf[1 + 256*PACKET_LEN] { REG_FIFO_DATA | READ_FLAG };
+        ASSERT_LE(n, 256);
+        ASSERT_TRUE(dev->transfer_fullduplex(buf, 1 + n*PACKET_LEN));
+        memcpy(packets, &buf[1], n*PACKET_LEN);
+    }
+
+    // check all bytes of the packet sampled this long after power on, at
+    // a 1 kHz ODR
+    void expect_packet(const uint8_t *packet, uint32_t ms) {
+        uint8_t expected[PACKET_LEN];
+        expected[0] = 0x68;              // accel, gyro and ODR timestamp
+        for (uint8_t axis=0; axis<6; axis++) {
+            const int16_t raw = raw_value(axis, ms);
+            expected[1 + 2*axis] = LOWBYTE(raw);
+            expected[2 + 2*axis] = HIGHBYTE(raw);
+        }
+        expected[13] = 21;               // temperature
+        const uint16_t timestamp = power_on_us + ms*1000;
+        expected[14] = LOWBYTE(timestamp);
+        expected[15] = HIGHBYTE(timestamp);
+        for (uint8_t i=0; i<PACKET_LEN; i++) {
+            EXPECT_EQ(packet[i], expected[i]) << "sample " << ms << " byte " << unsigned(i);
+        }
+    }
+
+    static uint64_t now_us;
+    uint64_t power_on_us = 0;
+
+private:
+    // a different value for each axis and each millisecond
+    static int16_t raw_value(uint8_t axis, uint32_t ms) {
+        const int16_t value = 1000*(axis+1) + ms;
+        return axis % 2 ? -value : value;
+    }
+
+    // the emulator truncates towards zero
+    static double mid_step(int16_t raw) {
+        return raw + (raw < 0 ? -0.5 : 0.5);
+    }
+
+    static TestAircraft *aircraft;
+};
+
+uint64_t ICM40609Samples::now_us = 1000000;
+TestAircraft *ICM40609Samples::aircraft;
+
+TEST_F(ICM40609Samples, NoneWhilePoweredDown)
 {
-    // gyro and accel in low noise mode at 1 kHz
-    EXPECT_TRUE(dev->write_register(REG_GYRO_CONFIG0, 0x06));
-    EXPECT_TRUE(dev->write_register(REG_ACCEL_CONFIG0, 0x06));
-    EXPECT_TRUE(dev->write_register(REG_PWR_MGMT0, 0x0F));
+    run_for(20000);
+    EXPECT_EQ(sample_count(), 0U);
+}
 
-    uint8_t count[2] {};
-    EXPECT_TRUE(dev->read_registers(REG_FIFO_COUNTH, count, sizeof(count)));
+TEST_F(ICM40609Samples, NoneInUnconfiguredI2CInstance)
+{
+    auto *i2c_dev = hal.i2c_mgr->get_device_ptr(1, 1);
+    ASSERT_NE(i2c_dev, nullptr);
+    power_on(ODR_1KHZ);
+    run_for(5000);
+    uint8_t count[2] { 0xFF, 0xFF };
+    {
+        WITH_SEMAPHORE(i2c_dev->get_semaphore());
+        EXPECT_TRUE(i2c_dev->read_registers(REG_FIFO_COUNTH, count, sizeof(count)));
+    }
     EXPECT_EQ(count[0], 0);
+    EXPECT_EQ(count[1], 0);
+    delete i2c_dev;
+}
 
-    // allocated as SITL does it: the model relies on zeroed memory
-    TestAircraft *aircraft = NEW_NOTHROW TestAircraft();
-    ASSERT_NE(aircraft, nullptr);
-    aircraft->update(sitl_input {});
-    delete aircraft;
-    EXPECT_TRUE(dev->read_registers(REG_FIFO_COUNTH, count, sizeof(count)));
-    EXPECT_GT(count[0], 0);
+TEST_F(ICM40609Samples, CountFollowsTime)
+{
+    power_on(ODR_1KHZ);
+    run_for(999);
+    EXPECT_EQ(sample_count(), 0U);
+    run_for(1);
+    EXPECT_EQ(sample_count(), 1U);
+    run_for(6000);
+    EXPECT_EQ(sample_count(), 7U);
+    run_for(500);
+    EXPECT_EQ(sample_count(), 7U);
+    run_for(500);
+    EXPECT_EQ(sample_count(), 8U);
+}
+
+// the rate depends on the ODR and not on the simulation step
+TEST_F(ICM40609Samples, RateOverOneSecond)
+{
+    const struct {
+        uint8_t odr;
+        uint32_t period_us;
+        uint32_t step_us;
+        uint32_t steps;
+        uint32_t samples;
+    } conditions[] {
+        { ODR_1KHZ, 1000, 250, 4000, 1000 },
+        { ODR_2KHZ, 500, 250, 4000, 2000 },
+        // the default simulation rate, 1200 Hz in whole microseconds
+        { ODR_1KHZ, 1000, 833, 1201, 1000 },
+        { ODR_2KHZ, 500, 833, 1201, 2000 },
+    };
+    for (const auto &c : conditions) {
+        write(REG_PWR_MGMT0, 0x00);
+        write(REG_SIGNAL_PATH_RESET, FIFO_FLUSH);
+        power_on(c.odr);
+        uint32_t samples = 0;
+        uint64_t next_read_us = power_on_us;
+        for (uint32_t i=0; i<c.steps; i++) {
+            step(c.step_us);
+            // reading must not change the steps
+            if (now_us >= next_read_us || i == c.steps-1) {
+                next_read_us += 10000;
+                const uint16_t n = sample_count();
+                uint8_t packets[256*PACKET_LEN];
+                if (n > 0) {
+                    read_samples(packets, n);
+                }
+                // what has been read follows time at every point
+                samples += n;
+                ASSERT_EQ(samples, (now_us - power_on_us) / c.period_us) << "step " << i;
+            }
+        }
+        EXPECT_EQ(samples, c.samples) << "odr " << unsigned(c.odr) << " step " << c.step_us;
+        EXPECT_EQ(sample_count(), 0U);
+    }
+}
+
+TEST_F(ICM40609Samples, NoBacklogAfterPowerDown)
+{
+    power_on(ODR_1KHZ);
+    run_for(5000);
+    EXPECT_EQ(sample_count(), 5U);
+    write(REG_PWR_MGMT0, 0x00);
+    run_for(50000);
+    EXPECT_EQ(sample_count(), 5U);
+    power_on(ODR_1KHZ);
+    run_for(3000);
+    EXPECT_EQ(sample_count(), 8U);
+}
+
+TEST_F(ICM40609Samples, FlushIsAnAction)
+{
+    power_on(ODR_1KHZ);
+    run_for(10000);
+    EXPECT_EQ(sample_count(), 10U);
+    write(REG_SIGNAL_PATH_RESET, FIFO_FLUSH);
+    EXPECT_EQ(sample_count(), 0U);
+    // the bit clears itself, section 13.26
+    uint8_t value = 0xFF;
+    EXPECT_TRUE(dev->read_registers(REG_SIGNAL_PATH_RESET, &value, 1));
+    EXPECT_EQ(value, 0);
+    // and sampling goes on
+    run_for(3000);
+    EXPECT_EQ(sample_count(), 3U);
+}
+
+// a sample taken before the flush must not appear after it, also if the
+// device has not been updated since
+TEST_F(ICM40609Samples, FlushBetweenUpdates)
+{
+    power_on(ODR_1KHZ);
+    step(833);
+    step(833);
+    // now at 1666, while the last update was at 833
+    write(REG_SIGNAL_PATH_RESET, FIFO_FLUSH);
+    EXPECT_EQ(sample_count(), 0U);
+    // at 1999 there is still nothing new
+    step(333);
+    EXPECT_EQ(sample_count(), 0U);
+    // the flush does not move the ODR phase: the next one is at 2000
+    step(1);
+    ASSERT_EQ(sample_count(), 1U);
+    uint8_t packet[PACKET_LEN] {};
+    read_samples(packet, 1);
+    expect_packet(packet, 2);
+}
+
+// the same for the other registers that decide what is stored
+TEST_F(ICM40609Samples, RegisterWritesBetweenUpdates)
+{
+    uint8_t packet[PACKET_LEN] {};
+
+    // the sample at 1000 was taken in bypass mode and is lost
+    write(REG_FIFO_CONFIG, 0x00);
+    power_on(ODR_1KHZ);
+    step(833);
+    step(833);
+    write(REG_FIFO_CONFIG, 0x80);
+    EXPECT_EQ(sample_count(), 0U);
+    step(833);
+    ASSERT_EQ(sample_count(), 1U);
+    read_samples(packet, 1);
+    expect_packet(packet, 2);
+
+    // the sample at 1000 was taken before power down and is kept
+    write(REG_PWR_MGMT0, 0x00);
+    power_on(ODR_1KHZ);
+    step(833);
+    step(833);
+    write(REG_PWR_MGMT0, 0x00);
+    EXPECT_EQ(sample_count(), 1U);
+    step(833);
+    EXPECT_EQ(sample_count(), 1U);
+}
+
+// a reset device has its FIFO in bypass mode, section 13.4
+TEST_F(ICM40609Samples, NoneStoredInBypassMode)
+{
+    write(REG_FIFO_CONFIG, 0x00);
+    power_on(ODR_1KHZ);
+    run_for(10000);
+    EXPECT_EQ(sample_count(), 0U);
+    write(REG_FIFO_CONFIG, 0x80);
+    run_for(3000);
+    EXPECT_EQ(sample_count(), 3U);
+}
+
+// 16 samples are 256 bytes, which does not fit in 8 bits.  24 is the
+// most the driver asks for in one transfer
+TEST_F(ICM40609Samples, BurstReads)
+{
+    for (const uint8_t n : { 1, 4, 16, 24 }) {
+        write(REG_PWR_MGMT0, 0x00);
+        write(REG_SIGNAL_PATH_RESET, FIFO_FLUSH);
+        power_on(ODR_1KHZ);
+        run_for((n + 3) * 1000);
+        ASSERT_EQ(sample_count(), n + 3U);
+
+        uint8_t packets[24*PACKET_LEN] {};
+        read_samples(packets, n);
+        for (uint8_t i=0; i<n; i++) {
+            expect_packet(&packets[i*PACKET_LEN], i + 1);
+        }
+        EXPECT_EQ(sample_count(), 3U);
+
+        // the rest is still in order
+        read_samples(packets, 3);
+        for (uint8_t i=0; i<3; i++) {
+            expect_packet(&packets[i*PACKET_LEN], n + i + 1);
+        }
+        EXPECT_EQ(sample_count(), 0U);
+    }
+}
+
+// 2048 bytes; in stop on full mode the oldest samples are kept
+TEST_F(ICM40609Samples, StopsWhenFull)
+{
+    power_on(ODR_1KHZ);
+    run_for(200000);
+    ASSERT_EQ(sample_count(), 128U);
+    uint8_t packets[24*PACKET_LEN] {};
+    read_samples(packets, 24);
+    expect_packet(&packets[0], 1);
+    expect_packet(&packets[23*PACKET_LEN], 24);
+    // samples lost while it was full do not come back
+    run_for(5000);
+    EXPECT_EQ(sample_count(), 128U - 24U + 5U);
+
+    // also not the one that came just before room was made
+    run_for(50000 + 750);
+    ASSERT_EQ(sample_count(), 128U);
+    step(250);
+    read_samples(packets, 24);
+    EXPECT_EQ(sample_count(), 128U - 24U);
+    run_for(1250);
+    EXPECT_EQ(sample_count(), 128U - 24U + 1U);
 }
 
 #endif  // AP_SIM_ICM40609_ENABLED

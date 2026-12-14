@@ -4,7 +4,23 @@
 
 void SITL::InvensenseV3::update(const class Aircraft &aircraft)
 {
+    // catch each step's motion, also when nobody uses the bus
+    take_samples();
+}
+
+void SITL::InvensenseV3::take_samples()
+{
     ASSERT_STORAGE_SIZE(FIFOData, 16);
+
+    const uint32_t period_ns = sample_period_ns();
+    if (period_ns == 0) {
+        return;
+    }
+    const uint64_t samples_due = (AP_HAL::micros64() - odr_start_us) * 1000 / period_ns;
+    if (!fifo_stores_samples()) {
+        samples_made = samples_due;
+        return;
+    }
 
     const SIM *sitl = AP::sitl();
     const int16_t xAccel = sitl->state.xAccel / accel_scale();
@@ -20,15 +36,88 @@ void SITL::InvensenseV3::update(const class Aircraft &aircraft)
         { xAccel, yAccel, zAccel },
         { p, q, r },
         21,  // temperature
-        AP_HAL::millis16()   // timestamp
+        0    // timestamp, below
     };
 
-    for (uint8_t i=0; i<2; i++) {
+    // an ODR above the simulation rate gives several samples per step.
+    // They all carry the motion of this step, there is nothing between
+    while (samples_made < samples_due) {
+        samples_made++;
+        new_data.timestamp = odr_start_us + samples_made * period_ns / 1000;
         if (!write_to_fifo(InvensenseV3DevReg::FIFO_DATA, (uint8_t*)&new_data, sizeof(new_data))) {
-            return;
+            // the FIFO stops when full, these samples are lost
+            samples_made = samples_due;
         }
     }
-    update_sample_count();
+}
+
+// time between samples, or zero if the sensors are off
+uint32_t SITL::InvensenseV3::sample_period_ns()
+{
+    const uint8_t power = get_register(InvensenseV3DevReg::PWR_MGMT0);
+    if ((power & 0x0F) == 0) {
+        return 0;
+    }
+    if (power != 0x0F) {
+        AP_HAL::panic("InvensenseV3: power mode 0x%02x is not modelled", (unsigned)power);
+    }
+
+    const uint8_t gyro_config = get_register(InvensenseV3DevReg::GYRO_CONFIG0);
+    const uint8_t accel_config = get_register(InvensenseV3DevReg::ACCEL_CONFIG0);
+    if (gyro_config != accel_config) {
+        AP_HAL::panic("InvensenseV3: different gyro (0x%02x) and accel (0x%02x) settings are not modelled",
+                      (unsigned)gyro_config, (unsigned)accel_config);
+    }
+    switch (gyro_config) {
+    // the rates the driver uses, at full scale range
+    case 0x03:
+        return 125000;   // 8 kHz
+    case 0x04:
+        return 250000;   // 4 kHz
+    case 0x05:
+        return 500000;   // 2 kHz
+    case 0x06:
+        return 1000000;  // 1 kHz
+    }
+    AP_HAL::panic("InvensenseV3: ODR and range setting 0x%02x is not modelled", (unsigned)gyro_config);
+}
+
+bool SITL::InvensenseV3::fifo_stores_samples()
+{
+    const uint8_t mode = get_register(InvensenseV3DevReg::FIFO_CONFIG) >> 6;
+    if (mode == 0) {
+        // bypass, the state after reset
+        return false;
+    }
+    if (mode == 1) {
+        AP_HAL::panic("InvensenseV3: FIFO stream mode is not modelled");
+    }
+    // without gyro and accel packets there are no FIFO writes
+    return (get_register(InvensenseV3DevReg::FIFO_CONFIG1) & 0x03) != 0;
+}
+
+void SITL::InvensenseV3::rdwr_store_register_value(uint8_t reg, uint8_t value)
+{
+    switch (reg) {
+    case InvensenseV3DevReg::SIGNAL_PATH_RESET:
+        if (value & 0x02) {
+            // FIFO_FLUSH
+            value_lengths[InvensenseV3DevReg::FIFO_DATA] = 0;
+            update_sample_count();
+        }
+        // write on clear, so it reads back as zero
+        value = 0;
+        break;
+    case InvensenseV3DevReg::PWR_MGMT0:
+    case InvensenseV3DevReg::GYRO_CONFIG0:
+    case InvensenseV3DevReg::ACCEL_CONFIG0:
+        if (value != get_register(reg)) {
+            odr_start_us = AP_HAL::micros64();
+            samples_made = 0;
+        }
+        break;
+    }
+    I2CRegisters_8Bit::rdwr_store_register_value(reg, value);
 }
 
 // assert_register_values ensures register states when we go to do
@@ -42,10 +131,7 @@ void SITL::InvensenseV3::assert_register_values()
         { InvensenseV3DevReg::FIFO_CONFIG, 0x80 },
         { InvensenseV3DevReg::FIFO_CONFIG1, 0x07 },
         { InvensenseV3DevReg::INTF_CONFIG0, 0xC0 },
-        { InvensenseV3DevReg::SIGNAL_PATH_RESET, 2 },
         { InvensenseV3DevReg::PWR_MGMT0, 0x0f },
-        { InvensenseV3DevReg::GYRO_CONFIG0, 0x05 },
-        { InvensenseV3DevReg::ACCEL_CONFIG0, 0x05 },
     };
     for (const auto &stuff : expected) {
         assert_register_value(stuff.reg, stuff.value);
@@ -54,6 +140,10 @@ void SITL::InvensenseV3::assert_register_values()
 
 int SITL::InvensenseV3::rdwr(I2C::i2c_rdwr_ioctl_data *&data)
 {
+    // drivers run after the clock has moved and before the next update().
+    // Samples from before this transfer must not be affected by it
+    take_samples();
+
     if (current_bank != 0) {
         // the FIFO and the sample count are in bank 0 only
         UserBank &bank = user_bank(current_bank);
@@ -118,7 +208,7 @@ int SITL::InvensenseV3::rdwr_fifo(I2C::i2c_rdwr_ioctl_data *&data)
             AP_HAL::panic("Unexpected flags");
         }
 
-        const uint8_t len = data->msgs[1].len;
+        const uint16_t len = data->msgs[1].len;
         if (len > value_lengths[addr]) {
             if (value_lengths[addr] != 0) {
                 // we expect reads and writes into the fifo to be the same size
