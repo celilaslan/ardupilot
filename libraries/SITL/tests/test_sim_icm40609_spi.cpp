@@ -4,6 +4,7 @@
 #include <AP_HAL/I2CDevice.h>
 #include <AP_HAL/SPIDevice.h>
 #include <SITL/SIM_Aircraft.h>
+#include <SITL/SIM_ICM40609_SPI.h>
 #include <SITL/SITL.h>
 
 const AP_HAL::HAL& hal = AP_HAL::get_HAL();
@@ -226,6 +227,11 @@ protected:
         sim.state.pitchRate = mid_step(raw_value(4, n)) * gyro_scale_dps;
         sim.state.yawRate = mid_step(raw_value(5, n)) * gyro_scale_dps;
         hal.scheduler->stop_clock(now_us);
+    }
+
+    // the part of step() that a device outside the HAL would miss
+    void update_device(SITL::ICM40609_SPI &imu) {
+        imu.update(*aircraft);
     }
 
     // steps of 250 us, the last one shorter if needed to end on time
@@ -1237,34 +1243,52 @@ TEST_F(ICM40609Changes, RangeOfAccelThatIsOff)
 }
 
 // a sensor that has not been on since the reset has no last sample.  Its
-// data are zero until it is ready (section 13.27).  This uses the I2C
-// instance, which no other test switches on, and leaves it off again
+// data are zero until it is ready (section 13.27).  The devices behind the
+// HAL live through all tests and would keep the last sample of an earlier
+// one, so this needs a device of its own
 TEST_F(ICM40609Changes, FirstStartGivesZeros)
 {
-    auto *i2c_dev = hal.i2c_mgr->get_device_ptr(1, 1);
-    ASSERT_NE(i2c_dev, nullptr);
-    i2c_dev->get_semaphore()->take_blocking();
-    EXPECT_TRUE(i2c_dev->write_register(REG_FIFO_CONFIG, 0x80));
-    EXPECT_TRUE(i2c_dev->write_register(REG_FIFO_CONFIG1, 0x07));
-    EXPECT_TRUE(i2c_dev->write_register(REG_INTF_CONFIG0, 0xC0));
-    EXPECT_TRUE(i2c_dev->write_register(REG_GYRO_CONFIG0, ODR_1KHZ));
-    EXPECT_TRUE(i2c_dev->write_register(REG_ACCEL_CONFIG0, ODR_1KHZ));
-    EXPECT_TRUE(i2c_dev->write_register(REG_PWR_MGMT0, 0x0F));
+    // allocated, as the model relies on zeroed memory, and never freed:
+    // simulated devices live as long as the simulation
+    auto *imu = NEW_NOTHROW SITL::ICM40609_SPI();
+    ASSERT_NE(imu, nullptr);
+    imu->init();
+    const uint8_t writes[][2] {
+        { REG_FIFO_CONFIG, 0x80 },
+        { REG_FIFO_CONFIG1, 0x07 },
+        { REG_INTF_CONFIG0, 0xC0 },
+        { REG_GYRO_CONFIG0, ODR_1KHZ },
+        { REG_ACCEL_CONFIG0, ODR_1KHZ },
+        { REG_PWR_MGMT0, 0x0F },
+    };
+    for (const auto &w : writes) {
+        SITL::SPI::spi_ioc_transfer segment {};
+        segment.tx_buf = (uint64_t)w;
+        segment.len = sizeof(w);
+        SITL::SPI::spi_ioc_transfer *data = &segment;
+        ASSERT_EQ(imu->rdwr(1, data), 0);
+    }
     set_time_zero();
-    run_to(32000);
+    while (now_us < zero_us + 32000) {
+        update_device(*imu);
+        step(250);
+    }
     for (uint8_t ms=10; ms<=32; ms++) {
+        const uint8_t address = REG_FIFO_DATA | READ_FLAG;
         Packet packet {};
-        EXPECT_TRUE(i2c_dev->read_registers(REG_FIFO_DATA, (uint8_t*)&packet, sizeof(packet)));
+        SITL::SPI::spi_ioc_transfer segments[2] {};
+        segments[0].tx_buf = (uint64_t)&address;
+        segments[0].len = 1;
+        segments[1].rx_buf = (uint64_t)&packet;
+        segments[1].len = sizeof(packet);
+        SITL::SPI::spi_ioc_transfer *data = segments;
+        ASSERT_EQ(imu->rdwr(2, data), 0);
         EXPECT_EQ(packet.timestamp, uint16_t(zero_us + ms*1000));
         for (uint8_t axis=0; axis<3; axis++) {
             EXPECT_EQ(packet.accel[axis], raw_at(axis, ms)) << "packet at " << unsigned(ms);
             EXPECT_EQ(packet.gyro[axis], ms < 30 ? 0 : raw_at(3 + axis, ms)) << "packet at " << unsigned(ms);
         }
     }
-    EXPECT_TRUE(i2c_dev->write_register(REG_PWR_MGMT0, 0x00));
-    EXPECT_TRUE(i2c_dev->write_register(REG_SIGNAL_PATH_RESET, FIFO_FLUSH));
-    i2c_dev->get_semaphore()->give();
-    delete i2c_dev;
 }
 
 #endif  // AP_SIM_ICM40609_ENABLED
