@@ -260,7 +260,6 @@ protected:
     static uint64_t now_us;
     uint64_t power_on_us = 0;
 
-private:
     // a different value for each axis and each millisecond
     static int16_t raw_value(uint8_t axis, uint32_t ms) {
         const int16_t value = 1000*(axis+1) + ms;
@@ -272,6 +271,7 @@ private:
         return raw + (raw < 0 ? -0.5 : 0.5);
     }
 
+private:
     static TestAircraft *aircraft;
 };
 
@@ -496,6 +496,203 @@ TEST_F(ICM40609Samples, StopsWhenFull)
     EXPECT_EQ(sample_count(), 128U - 24U);
     run_for(1250);
     EXPECT_EQ(sample_count(), 128U - 24U + 1U);
+}
+
+/*
+  changes of the power mode while the sensor is running, as another master
+  on the bus can make them.  Sections are those of DS-000330 Rev 1.2.  It
+  leaves open what happens to the sample times and to a FIFO that still
+  holds packets.  Assumed here:
+   - packets stay readable after the sensors are off
+   - a sensor keeps its sample times when only the other one is changed
+   - a sensor that is switched on has its first sample one period later
+ */
+class ICM40609Changes : public ICM40609Samples {
+protected:
+    struct PACKED Packet {
+        uint8_t header;
+        int16_t accel[3];
+        int16_t gyro[3];
+        int8_t temperature;
+        uint16_t timestamp;
+    };
+
+    void SetUp() override {
+        ICM40609Samples::SetUp();
+        if (HasFatalFailure()) {
+            return;
+        }
+        // well after the start, as the gyro has to stay on for at least
+        // 45 ms (section 13.29)
+        power_on(ODR_1KHZ);
+        run_for(100000);
+        // time zero is right after a sample, with an empty FIFO
+        flush();
+        for (uint8_t i=0; i<4 && sample_count() == 0; i++) {
+            step(250);
+        }
+        ASSERT_EQ(sample_count(), 1U);
+        set_time_zero();
+    }
+
+    void flush() {
+        write(REG_SIGNAL_PATH_RESET, FIFO_FLUSH);
+    }
+
+    void set_time_zero() {
+        flush();
+        zero_us = now_us;
+    }
+
+    void run_to(uint32_t time_us) {
+        while (now_us < zero_us + time_us) {
+            step(250);
+        }
+    }
+
+    Packet read_packet() {
+        Packet packet {};
+        static_assert(sizeof(packet) == PACKET_LEN, "packet size");
+        read_samples((uint8_t*)&packet, 1);
+        return packet;
+    }
+
+    // the motion changes each millisecond, so the data show when they were
+    // sampled.  All times are in milliseconds after time zero
+    void expect_packet_at(const Packet &packet, uint32_t ms, uint32_t accel_ms, uint32_t gyro_ms) {
+        // accel, gyro and ODR timestamp.  The last two bits mark a change of
+        // ODR (section 6.2); the driver ignores them
+        EXPECT_EQ(packet.header & 0xFC, 0x68) << "packet at " << ms;
+        EXPECT_EQ(packet.timestamp, uint16_t(zero_us + ms*1000)) << "packet at " << ms;
+        const uint32_t zero_ms = (zero_us - power_on_us) / 1000;
+        for (uint8_t axis=0; axis<3; axis++) {
+            EXPECT_EQ(packet.accel[axis], raw_value(axis, zero_ms + accel_ms))
+                << "packet at " << ms << " accel axis " << unsigned(axis);
+            EXPECT_EQ(packet.gyro[axis], raw_value(3 + axis, zero_ms + gyro_ms))
+                << "packet at " << ms << " gyro axis " << unsigned(axis);
+        }
+    }
+
+    uint64_t zero_us = 0;
+};
+
+// what is in the FIFO can still be read, and nothing is added
+TEST_F(ICM40609Changes, BothOff)
+{
+    run_to(5250);
+    write(REG_PWR_MGMT0, 0x00);
+    run_to(10000);
+    ASSERT_EQ(sample_count(), 5U);
+    for (uint8_t ms=1; ms<=5; ms++) {
+        expect_packet_at(read_packet(), ms, ms, ms);
+    }
+    EXPECT_EQ(sample_count(), 0U);
+    run_to(20000);
+    EXPECT_EQ(sample_count(), 0U);
+}
+
+// the packets keep their size, as that follows from FIFO_CONFIG1 (section
+// 6.4), and repeat the last gyro sample, as set in INTF_CONFIG0 (section
+// 13.27).  The write is between two samples: a model that starts the accel
+// again would have one packet less
+TEST_F(ICM40609Changes, GyroOff)
+{
+    run_to(5250);
+    write(REG_PWR_MGMT0, 0x03);
+    run_to(10000);
+    ASSERT_EQ(sample_count(), 10U);
+    for (uint8_t ms=1; ms<=10; ms++) {
+        expect_packet_at(read_packet(), ms, ms, MIN(ms, 5));
+    }
+}
+
+// the same for the accel, which has two codes for off
+TEST_F(ICM40609Changes, AccelOff)
+{
+    for (const uint8_t power : { 0x0C, 0x0D }) {
+        write(REG_PWR_MGMT0, 0x0F);
+        run_for(100000);
+        set_time_zero();
+        run_to(5250);
+        write(REG_PWR_MGMT0, power);
+        run_to(10000);
+        ASSERT_EQ(sample_count(), 10U) << "power mode " << unsigned(power);
+        for (uint8_t ms=1; ms<=10; ms++) {
+            expect_packet_at(read_packet(), ms, MIN(ms, 5), ms);
+        }
+    }
+}
+
+// the last sample is that of the sensor, not that of the last packet in the
+// FIFO.  A driver has read that one long before
+TEST_F(ICM40609Changes, GyroOffAfterFifoDrain)
+{
+    run_to(5000);
+    ASSERT_EQ(sample_count(), 5U);
+    for (uint8_t ms=1; ms<=5; ms++) {
+        expect_packet_at(read_packet(), ms, ms, ms);
+    }
+    ASSERT_EQ(sample_count(), 0U);
+    run_to(5250);
+    write(REG_PWR_MGMT0, 0x03);
+    run_to(10000);
+    ASSERT_EQ(sample_count(), 5U);
+    for (uint8_t ms=6; ms<=10; ms++) {
+        expect_packet_at(read_packet(), ms, ms, 5);
+    }
+    // a flush does not change it either
+    flush();
+    run_to(12000);
+    ASSERT_EQ(sample_count(), 2U);
+    for (uint8_t ms=11; ms<=12; ms++) {
+        expect_packet_at(read_packet(), ms, ms, 5);
+    }
+}
+
+// a gyro that is switched on at 15.25 has its samples at 16.25, 17.25 and so
+// on.  The accel and the packets stay at the full milliseconds, so each
+// packet has the gyro sample from 0.75 ms before
+TEST_F(ICM40609Changes, GyroOnAgain)
+{
+    run_to(5250);
+    write(REG_PWR_MGMT0, 0x03);
+    run_to(15250);
+    write(REG_PWR_MGMT0, 0x0F);
+    run_to(20000);
+    ASSERT_EQ(sample_count(), 20U);
+    for (uint8_t ms=1; ms<=20; ms++) {
+        expect_packet_at(read_packet(), ms, ms, ms <= 16 ? MIN(ms, 5) : ms - 1);
+    }
+    // the same long after
+    run_to(115000);
+    flush();
+    run_to(120000);
+    ASSERT_EQ(sample_count(), 5U);
+    for (uint8_t ms=116; ms<=120; ms++) {
+        expect_packet_at(read_packet(), ms, ms, ms - 1);
+    }
+}
+
+// the same for the accel.  Now the gyro is the one that kept going, and the
+// packets stay with it
+TEST_F(ICM40609Changes, AccelOnAgain)
+{
+    run_to(5250);
+    write(REG_PWR_MGMT0, 0x0C);
+    run_to(15250);
+    write(REG_PWR_MGMT0, 0x0F);
+    run_to(20000);
+    ASSERT_EQ(sample_count(), 20U);
+    for (uint8_t ms=1; ms<=20; ms++) {
+        expect_packet_at(read_packet(), ms, ms <= 16 ? MIN(ms, 5) : ms - 1, ms);
+    }
+    run_to(115000);
+    flush();
+    run_to(120000);
+    ASSERT_EQ(sample_count(), 5U);
+    for (uint8_t ms=116; ms<=120; ms++) {
+        expect_packet_at(read_packet(), ms, ms - 1, ms);
+    }
 }
 
 #endif  // AP_SIM_ICM40609_ENABLED

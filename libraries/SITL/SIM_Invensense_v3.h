@@ -112,8 +112,21 @@ private:
     void take_samples();
     uint32_t sample_period_ns();
     bool fifo_stores_samples();
-    uint64_t odr_start_us;   // when the current ODR and power mode were set
-    uint64_t samples_made;   // since then
+
+    // the gyro and the accel can be on without the other, so each has its
+    // own sample times.  The last sample stays when a sensor is switched
+    // off or the FIFO is emptied
+    struct Sensor {
+        uint64_t start_us;       // when it was switched on or its ODR was set
+        uint64_t samples_made;   // since then
+        int16_t last_sample[3];
+    };
+    Sensor gyro;
+    Sensor accel;
+    static bool gyro_is_on(uint8_t power) { return (power & 0x0C) == 0x0C; }
+    static bool accel_is_on(uint8_t power) { return (power & 0x03) == 0x03; }
+    static void start_sensor(Sensor &sensor);
+    static void sample_until(Sensor &sensor, const int16_t (&motion)[3], uint64_t time_ns, uint32_t period_ns);
 
     void add_fifo(const char *name, uint8_t reg, I2CRegisters::RegMode mode);
     bool write_to_fifo(uint8_t fifo, uint8_t *value, uint8_t valuelen);

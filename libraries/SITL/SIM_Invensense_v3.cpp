@@ -12,56 +12,87 @@ void SITL::InvensenseV3::take_samples()
 {
     ASSERT_STORAGE_SIZE(FIFOData, 16);
 
+    const uint8_t power = get_register(InvensenseV3DevReg::PWR_MGMT0);
+    const bool gyro_on = gyro_is_on(power);
+    const bool accel_on = accel_is_on(power);
+    const uint8_t gyro_mode = (power >> 2) & 0x03;
+    const uint8_t accel_mode = power & 0x03;
+    if (gyro_mode == 1 || gyro_mode == 2 || accel_mode == 2 ||
+        ((gyro_on || accel_on) && (power & 0xF0) != 0)) {
+        // gyro standby, accel low power mode, no temperature sensor
+        AP_HAL::panic("InvensenseV3: power mode 0x%02x is not modelled", (unsigned)power);
+    }
+    if (!gyro_on && !accel_on) {
+        return;
+    }
     const uint32_t period_ns = sample_period_ns();
-    if (period_ns == 0) {
-        return;
-    }
-    const uint64_t samples_due = (AP_HAL::micros64() - odr_start_us) * 1000 / period_ns;
-    if (!fifo_stores_samples()) {
-        samples_made = samples_due;
-        return;
-    }
+    const uint64_t now_ns = AP_HAL::micros64() * 1000;
 
     const SIM *sitl = AP::sitl();
-    const int16_t xAccel = sitl->state.xAccel / accel_scale();
-    const int16_t yAccel = sitl->state.yAccel / accel_scale();
-    const int16_t zAccel = sitl->state.zAccel / accel_scale();
-
-    const int16_t p = radians(sitl->state.rollRate) / gyro_scale();
-    const int16_t q = radians(sitl->state.pitchRate) / gyro_scale();
-    const int16_t r = radians(sitl->state.yawRate) / gyro_scale();
-
-    struct FIFOData new_data  {
-        0x68,
-        { xAccel, yAccel, zAccel },
-        { p, q, r },
-        21,  // temperature
-        0    // timestamp, below
+    const int16_t accel_motion[3] {
+        int16_t(sitl->state.xAccel / accel_scale()),
+        int16_t(sitl->state.yAccel / accel_scale()),
+        int16_t(sitl->state.zAccel / accel_scale())
     };
+    const int16_t gyro_motion[3] {
+        int16_t(radians(sitl->state.rollRate) / gyro_scale()),
+        int16_t(radians(sitl->state.pitchRate) / gyro_scale()),
+        int16_t(radians(sitl->state.yawRate) / gyro_scale())
+    };
+
+    // a packet comes with each sample of one of the sensors, the one that has
+    // been on for longer.  The other adds its last sample, whether it is new
+    // or not: that is what FIFO_HOLD_LAST_DATA_EN in INTF_CONFIG0 is for
+    const bool gyro_leads = gyro_on && (!accel_on || gyro.start_us < accel.start_us);
+    const Sensor &leader = gyro_leads ? gyro : accel;
 
     // an ODR above the simulation rate gives several samples per step.
     // They all carry the motion of this step, there is nothing between
-    while (samples_made < samples_due) {
-        samples_made++;
-        new_data.timestamp = odr_start_us + samples_made * period_ns / 1000;
-        if (!write_to_fifo(InvensenseV3DevReg::FIFO_DATA, (uint8_t*)&new_data, sizeof(new_data))) {
-            // the FIFO stops when full, these samples are lost
-            samples_made = samples_due;
+    while (true) {
+        const uint64_t packet_ns = leader.start_us * 1000 + (leader.samples_made + 1) * period_ns;
+        const uint64_t until_ns = MIN(packet_ns, now_ns);
+        if (gyro_on) {
+            sample_until(gyro, gyro_motion, until_ns, period_ns);
         }
+        if (accel_on) {
+            sample_until(accel, accel_motion, until_ns, period_ns);
+        }
+        if (packet_ns > now_ns) {
+            return;
+        }
+        if (!fifo_stores_samples()) {
+            continue;
+        }
+        struct FIFOData new_data {
+            0x68,
+            { accel.last_sample[0], accel.last_sample[1], accel.last_sample[2] },
+            { gyro.last_sample[0], gyro.last_sample[1], gyro.last_sample[2] },
+            21,  // temperature
+            uint16_t(packet_ns / 1000)
+        };
+        // the FIFO stops when full, then the packet is lost
+        write_to_fifo(InvensenseV3DevReg::FIFO_DATA, (uint8_t*)&new_data, sizeof(new_data));
     }
 }
 
-// time between samples, or zero if the sensors are off
+void SITL::InvensenseV3::start_sensor(Sensor &sensor)
+{
+    sensor.start_us = AP_HAL::micros64();
+    sensor.samples_made = 0;
+}
+
+void SITL::InvensenseV3::sample_until(Sensor &sensor, const int16_t (&motion)[3], uint64_t time_ns, uint32_t period_ns)
+{
+    const uint64_t samples_due = (time_ns - sensor.start_us * 1000) / period_ns;
+    if (samples_due > sensor.samples_made) {
+        sensor.samples_made = samples_due;
+        memcpy(sensor.last_sample, motion, sizeof(sensor.last_sample));
+    }
+}
+
+// time between samples of a sensor that is on
 uint32_t SITL::InvensenseV3::sample_period_ns()
 {
-    const uint8_t power = get_register(InvensenseV3DevReg::PWR_MGMT0);
-    if ((power & 0x0F) == 0) {
-        return 0;
-    }
-    if (power != 0x0F) {
-        AP_HAL::panic("InvensenseV3: power mode 0x%02x is not modelled", (unsigned)power);
-    }
-
     const uint8_t gyro_config = get_register(InvensenseV3DevReg::GYRO_CONFIG0);
     const uint8_t accel_config = get_register(InvensenseV3DevReg::ACCEL_CONFIG0);
     if (gyro_config != accel_config) {
@@ -108,12 +139,22 @@ void SITL::InvensenseV3::rdwr_store_register_value(uint8_t reg, uint8_t value)
         // write on clear, so it reads back as zero
         value = 0;
         break;
-    case InvensenseV3DevReg::PWR_MGMT0:
+    case InvensenseV3DevReg::PWR_MGMT0: {
+        // a sensor that stays on keeps its sample times
+        const uint8_t old_power = get_register(reg);
+        if (gyro_is_on(value) && !gyro_is_on(old_power)) {
+            start_sensor(gyro);
+        }
+        if (accel_is_on(value) && !accel_is_on(old_power)) {
+            start_sensor(accel);
+        }
+        break;
+    }
     case InvensenseV3DevReg::GYRO_CONFIG0:
     case InvensenseV3DevReg::ACCEL_CONFIG0:
         if (value != get_register(reg)) {
-            odr_start_us = AP_HAL::micros64();
-            samples_made = 0;
+            start_sensor(gyro);
+            start_sensor(accel);
         }
         break;
     }
@@ -131,7 +172,6 @@ void SITL::InvensenseV3::assert_register_values()
         { InvensenseV3DevReg::FIFO_CONFIG, 0x80 },
         { InvensenseV3DevReg::FIFO_CONFIG1, 0x07 },
         { InvensenseV3DevReg::INTF_CONFIG0, 0xC0 },
-        { InvensenseV3DevReg::PWR_MGMT0, 0x0f },
     };
     for (const auto &stuff : expected) {
         assert_register_value(stuff.reg, stuff.value);
