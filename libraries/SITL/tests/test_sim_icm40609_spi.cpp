@@ -210,13 +210,13 @@ protected:
         now_us += step_us;
         const double accel_scale = GRAVITY_MSS / 1024;
         const double gyro_scale_dps = degrees(0.0174532f / 16.4f);
-        const uint32_t ms = (now_us - power_on_us) / 1000;
-        sim.state.xAccel = mid_step(raw_value(0, ms)) * accel_scale;
-        sim.state.yAccel = mid_step(raw_value(1, ms)) * accel_scale;
-        sim.state.zAccel = mid_step(raw_value(2, ms)) * accel_scale;
-        sim.state.rollRate = mid_step(raw_value(3, ms)) * gyro_scale_dps;
-        sim.state.pitchRate = mid_step(raw_value(4, ms)) * gyro_scale_dps;
-        sim.state.yawRate = mid_step(raw_value(5, ms)) * gyro_scale_dps;
+        const uint32_t n = (now_us - power_on_us) / motion_step_us;
+        sim.state.xAccel = mid_step(raw_value(0, n)) * accel_scale;
+        sim.state.yAccel = mid_step(raw_value(1, n)) * accel_scale;
+        sim.state.zAccel = mid_step(raw_value(2, n)) * accel_scale;
+        sim.state.rollRate = mid_step(raw_value(3, n)) * gyro_scale_dps;
+        sim.state.pitchRate = mid_step(raw_value(4, n)) * gyro_scale_dps;
+        sim.state.yawRate = mid_step(raw_value(5, n)) * gyro_scale_dps;
         hal.scheduler->stop_clock(now_us);
     }
 
@@ -259,10 +259,11 @@ protected:
 
     static uint64_t now_us;
     uint64_t power_on_us = 0;
+    uint32_t motion_step_us = 1000;   // how long the motion stays the same
 
-    // a different value for each axis and each millisecond
-    static int16_t raw_value(uint8_t axis, uint32_t ms) {
-        const int16_t value = 1000*(axis+1) + ms;
+    // a different value for each axis and each step of the motion
+    static int16_t raw_value(uint8_t axis, uint32_t n) {
+        const int16_t value = 1000*(axis+1) + n;
         return axis % 2 ? -value : value;
     }
 
@@ -499,16 +500,19 @@ TEST_F(ICM40609Samples, StopsWhenFull)
 }
 
 /*
-  changes of the power mode while the sensor is running, as another master
-  on the bus can make them.  Sections are those of DS-000330 Rev 1.2.  It
-  leaves open what happens to the sample times and to a FIFO that still
-  holds packets.  Assumed here:
+  changes of power mode and ODR while the sensor is running, as another
+  master on the bus can make them.  Sections are those of
+  DS-000330 Rev 1.2.  It leaves open what happens to the sample times and
+  to a FIFO that still holds packets.  Assumed here:
    - packets stay readable after the sensors are off
    - a sensor keeps its sample times when only the other one is changed
    - a sensor that is switched on has its first sample one period later
+   - a new ODR starts the sample times of its sensor again
  */
 class ICM40609Changes : public ICM40609Samples {
 protected:
+    static const uint8_t ODR_200HZ = 0x07;
+
     struct PACKED Packet {
         uint8_t header;
         int16_t accel[3];
@@ -522,6 +526,9 @@ protected:
         if (HasFatalFailure()) {
             return;
         }
+        // new motion in each simulation step, to see a sample that is only
+        // one step early or late
+        motion_step_us = 250;
         // well after the start, as the gyro has to stay on for at least
         // 45 ms (section 13.29)
         power_on(ODR_1KHZ);
@@ -557,18 +564,22 @@ protected:
         return packet;
     }
 
-    // the motion changes each millisecond, so the data show when they were
-    // sampled.  All times are in milliseconds after time zero
-    void expect_packet_at(const Packet &packet, uint32_t ms, uint32_t accel_ms, uint32_t gyro_ms) {
+    // the data the sensor gives for the motion at this time.  All times are
+    // in milliseconds after time zero
+    int16_t raw_at(uint8_t axis, float ms) {
+        return raw_value(axis, (zero_us - power_on_us + uint32_t(ms*1000)) / motion_step_us);
+    }
+
+    // check when the packet was made and when each sensor was sampled for it
+    void expect_packet_at(const Packet &packet, float ms, float accel_ms, float gyro_ms) {
         // accel, gyro and ODR timestamp.  The last two bits mark a change of
         // ODR (section 6.2); the driver ignores them
         EXPECT_EQ(packet.header & 0xFC, 0x68) << "packet at " << ms;
-        EXPECT_EQ(packet.timestamp, uint16_t(zero_us + ms*1000)) << "packet at " << ms;
-        const uint32_t zero_ms = (zero_us - power_on_us) / 1000;
+        EXPECT_EQ(packet.timestamp, uint16_t(zero_us + uint32_t(ms*1000))) << "packet at " << ms;
         for (uint8_t axis=0; axis<3; axis++) {
-            EXPECT_EQ(packet.accel[axis], raw_value(axis, zero_ms + accel_ms))
+            EXPECT_EQ(packet.accel[axis], raw_at(axis, accel_ms))
                 << "packet at " << ms << " accel axis " << unsigned(axis);
-            EXPECT_EQ(packet.gyro[axis], raw_value(3 + axis, zero_ms + gyro_ms))
+            EXPECT_EQ(packet.gyro[axis], raw_at(3 + axis, gyro_ms))
                 << "packet at " << ms << " gyro axis " << unsigned(axis);
         }
     }
@@ -661,7 +672,7 @@ TEST_F(ICM40609Changes, GyroOnAgain)
     run_to(20000);
     ASSERT_EQ(sample_count(), 20U);
     for (uint8_t ms=1; ms<=20; ms++) {
-        expect_packet_at(read_packet(), ms, ms, ms <= 16 ? MIN(ms, 5) : ms - 1);
+        expect_packet_at(read_packet(), ms, ms, ms <= 16 ? MIN(ms, 5) : ms - 0.75);
     }
     // the same long after
     run_to(115000);
@@ -669,7 +680,7 @@ TEST_F(ICM40609Changes, GyroOnAgain)
     run_to(120000);
     ASSERT_EQ(sample_count(), 5U);
     for (uint8_t ms=116; ms<=120; ms++) {
-        expect_packet_at(read_packet(), ms, ms, ms - 1);
+        expect_packet_at(read_packet(), ms, ms, ms - 0.75);
     }
 }
 
@@ -684,14 +695,166 @@ TEST_F(ICM40609Changes, AccelOnAgain)
     run_to(20000);
     ASSERT_EQ(sample_count(), 20U);
     for (uint8_t ms=1; ms<=20; ms++) {
-        expect_packet_at(read_packet(), ms, ms <= 16 ? MIN(ms, 5) : ms - 1, ms);
+        expect_packet_at(read_packet(), ms, ms <= 16 ? MIN(ms, 5) : ms - 0.75, ms);
     }
     run_to(115000);
     flush();
     run_to(120000);
     ASSERT_EQ(sample_count(), 5U);
     for (uint8_t ms=116; ms<=120; ms++) {
-        expect_packet_at(read_packet(), ms, ms - 1, ms);
+        expect_packet_at(read_packet(), ms, ms - 0.75, ms);
+    }
+}
+
+// the two registers are written one after the other at the same time, so
+// they differ in between.  That must not leave a trace
+TEST_F(ICM40609Changes, BothSlower)
+{
+    write(REG_GYRO_CONFIG0, ODR_200HZ);
+    write(REG_ACCEL_CONFIG0, ODR_200HZ);
+    run_to(4750);
+    EXPECT_EQ(sample_count(), 0U);
+    run_to(9750);
+    EXPECT_EQ(sample_count(), 1U);
+    run_to(10000);
+    ASSERT_EQ(sample_count(), 2U);
+    expect_packet_at(read_packet(), 5, 5, 5);
+    expect_packet_at(read_packet(), 10, 10, 10);
+}
+
+// packets come at the higher rate.  The slower sensor repeats its last
+// sample when it has no new one, section 13.27
+TEST_F(ICM40609Changes, GyroSlower)
+{
+    write(REG_GYRO_CONFIG0, ODR_200HZ);
+    run_to(10000);
+    ASSERT_EQ(sample_count(), 10U);
+    for (uint8_t ms=1; ms<=10; ms++) {
+        expect_packet_at(read_packet(), ms, ms, ms / 5 * 5);
+    }
+}
+
+TEST_F(ICM40609Changes, AccelSlower)
+{
+    write(REG_ACCEL_CONFIG0, ODR_200HZ);
+    run_to(10000);
+    ASSERT_EQ(sample_count(), 10U);
+    for (uint8_t ms=1; ms<=10; ms++) {
+        expect_packet_at(read_packet(), ms, ms / 5 * 5, ms);
+    }
+}
+
+// a new gyro ODR between two samples does not move those of the accel.  The
+// gyro is sampled at 5.25 and 10.25, and at 13.25 and so on when it has its
+// old ODR again.  The next packet is the first to show it
+TEST_F(ICM40609Changes, GyroSlowerBetweenSamples)
+{
+    run_to(250);
+    write(REG_GYRO_CONFIG0, ODR_200HZ);
+    run_to(12250);
+    write(REG_GYRO_CONFIG0, ODR_1KHZ);
+    run_to(16000);
+    ASSERT_EQ(sample_count(), 16U);
+    const float gyro_ms[16] {
+        0, 0, 0, 0, 0,
+        5.25, 5.25, 5.25, 5.25, 5.25,
+        10.25, 10.25, 10.25,
+        13.25, 14.25, 15.25
+    };
+    for (uint8_t i=0; i<16; i++) {
+        expect_packet_at(read_packet(), i + 1, i + 1, gyro_ms[i]);
+    }
+}
+
+// the same for the accel.  When both have the same ODR again, the packets
+// stay with the gyro, which kept its sample times
+TEST_F(ICM40609Changes, AccelSlowerBetweenSamples)
+{
+    run_to(250);
+    write(REG_ACCEL_CONFIG0, ODR_200HZ);
+    run_to(12250);
+    write(REG_ACCEL_CONFIG0, ODR_1KHZ);
+    run_to(16000);
+    ASSERT_EQ(sample_count(), 16U);
+    const float accel_ms[16] {
+        0, 0, 0, 0, 0,
+        5.25, 5.25, 5.25, 5.25, 5.25,
+        10.25, 10.25, 10.25,
+        13.25, 14.25, 15.25
+    };
+    for (uint8_t i=0; i<16; i++) {
+        expect_packet_at(read_packet(), i + 1, accel_ms[i], i + 1);
+    }
+}
+
+// the ODR of a sensor that is off has no effect, even if it is a reserved
+// code or higher than that of the other one
+TEST_F(ICM40609Changes, OdrOfGyroThatIsOff)
+{
+    run_to(5250);
+    write(REG_PWR_MGMT0, 0x03);
+    write(REG_GYRO_CONFIG0, 0x00);
+    run_to(8250);
+    write(REG_GYRO_CONFIG0, ODR_2KHZ);
+    run_to(10000);
+    ASSERT_EQ(sample_count(), 10U);
+    for (uint8_t ms=1; ms<=10; ms++) {
+        expect_packet_at(read_packet(), ms, ms, MIN(ms, 5));
+    }
+}
+
+// the packets go over to a sensor that becomes the faster one, also if the
+// other one has been on for longer
+TEST_F(ICM40609Changes, GyroFasterBetweenSamples)
+{
+    run_to(250);
+    write(REG_GYRO_CONFIG0, ODR_2KHZ);
+    run_to(3000);
+    ASSERT_EQ(sample_count(), 5U);
+    expect_packet_at(read_packet(), 0.75, 0, 0.75);
+    expect_packet_at(read_packet(), 1.25, 1, 1.25);
+    expect_packet_at(read_packet(), 1.75, 1, 1.75);
+    expect_packet_at(read_packet(), 2.25, 2, 2.25);
+    expect_packet_at(read_packet(), 2.75, 2, 2.75);
+}
+
+// all rates that both sensors have in low noise mode, sections 13.30, 13.31
+TEST_F(ICM40609Changes, RateTable)
+{
+    const struct {
+        uint8_t odr;
+        uint32_t period_ns;
+    } rates[] {
+        { 0x01,    31250 },  // 32 kHz
+        { 0x02,    62500 },
+        { 0x03,   125000 },
+        { 0x04,   250000 },
+        { 0x05,   500000 },
+        { 0x06,  1000000 },  // 1 kHz
+        { 0x07,  5000000 },  // 200 Hz
+        { 0x08, 10000000 },
+        { 0x09, 20000000 },
+        { 0x0A, 40000000 },
+        { 0x0B, 80000000 },  // 12.5 Hz
+        { 0x0F,  2000000 },  // 500 Hz
+    };
+    for (const auto &rate : rates) {
+        write(REG_GYRO_CONFIG0, rate.odr);
+        write(REG_ACCEL_CONFIG0, rate.odr);
+        set_time_zero();
+        uint32_t samples = 0;
+        while (now_us < zero_us + 400000) {
+            step(250);
+            const uint16_t n = sample_count();
+            if (n > 0) {
+                uint8_t packets[8*PACKET_LEN];
+                ASSERT_LE(n, 8U);
+                read_samples(packets, n);
+            }
+            samples += n;
+            ASSERT_EQ(samples, (now_us - zero_us) * 1000 / rate.period_ns)
+                << "ODR code " << unsigned(rate.odr) << " at " << now_us - zero_us;
+        }
     }
 }
 

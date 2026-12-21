@@ -37,6 +37,7 @@ static const uint8_t REG_FIFO_CONFIG = 0x16;
 static const uint8_t REG_FIFO_COUNTH = 0x2E;
 static const uint8_t REG_FIFO_DATA = 0x30;
 static const uint8_t REG_INTF_CONFIG0 = 0x4C;
+static const uint8_t REG_SIGNAL_PATH_RESET = 0x4B;
 static const uint8_t REG_PWR_MGMT0 = 0x4E;
 static const uint8_t REG_GYRO_CONFIG0 = 0x4F;
 static const uint8_t REG_ACCEL_CONFIG0 = 0x50;
@@ -332,6 +333,24 @@ TEST_F(ICM40609Tamper, TwoRegistersAtOnce)
         "1,1,3001,3001,0x50,0x06,0x26,ok",
         "2,2,3001,3001,0x4E,0x00,0x10,ok",
     });
+}
+
+// both rates are changed at the same time while the sensor is on.  They
+// differ between the two writes, which must not leave a trace
+TEST_F(ICM40609Tamper, BothRatesWhileOn)
+{
+    start_with("100001, 0, 1, 0x4F, 0x07\n"
+               "100001, 0, 1, 0x50, 0x07\n");
+    power_on_1khz();
+    run_until(100001);
+    write(REG_SIGNAL_PATH_RESET, 0x02);
+    EXPECT_EQ(sample_count(), 0U);
+    run_until(109751);
+    EXPECT_EQ(sample_count(), 1U);
+    run_until(110001);
+    EXPECT_EQ(sample_count(), 2U);
+    expect_log({ "1,1,100001,100001,0x4F,0x06,0x07,ok",
+                 "2,2,100001,100001,0x50,0x06,0x07,ok" });
 }
 
 // rows that fall into the same step keep the order of their times

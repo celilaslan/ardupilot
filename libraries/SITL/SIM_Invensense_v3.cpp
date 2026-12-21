@@ -25,7 +25,8 @@ void SITL::InvensenseV3::take_samples()
     if (!gyro_on && !accel_on) {
         return;
     }
-    const uint32_t period_ns = sample_period_ns();
+    const uint32_t gyro_period_ns = gyro_on ? sample_period_ns(get_register(InvensenseV3DevReg::GYRO_CONFIG0)) : 0;
+    const uint32_t accel_period_ns = accel_on ? sample_period_ns(get_register(InvensenseV3DevReg::ACCEL_CONFIG0)) : 0;
     const uint64_t now_ns = AP_HAL::micros64() * 1000;
 
     const SIM *sitl = AP::sitl();
@@ -40,22 +41,27 @@ void SITL::InvensenseV3::take_samples()
         int16_t(radians(sitl->state.yawRate) / gyro_scale())
     };
 
-    // a packet comes with each sample of one of the sensors, the one that has
-    // been on for longer.  The other adds its last sample, whether it is new
-    // or not: that is what FIFO_HOLD_LAST_DATA_EN in INTF_CONFIG0 is for
-    const bool gyro_leads = gyro_on && (!accel_on || gyro.start_us < accel.start_us);
+    // a packet comes with each sample of one of the sensors: the faster one,
+    // or at the same ODR the one that has kept its sample times for longer.
+    // The other adds its last sample, whether it is new or not: that is what
+    // FIFO_HOLD_LAST_DATA_EN in INTF_CONFIG0 is for
+    const bool gyro_leads = gyro_on &&
+                            (!accel_on ||
+                             gyro_period_ns < accel_period_ns ||
+                             (gyro_period_ns == accel_period_ns && gyro.start_us < accel.start_us));
     const Sensor &leader = gyro_leads ? gyro : accel;
+    const uint32_t leader_period_ns = gyro_leads ? gyro_period_ns : accel_period_ns;
 
     // an ODR above the simulation rate gives several samples per step.
     // They all carry the motion of this step, there is nothing between
     while (true) {
-        const uint64_t packet_ns = leader.start_us * 1000 + (leader.samples_made + 1) * period_ns;
+        const uint64_t packet_ns = leader.start_us * 1000 + (leader.samples_made + 1) * leader_period_ns;
         const uint64_t until_ns = MIN(packet_ns, now_ns);
         if (gyro_on) {
-            sample_until(gyro, gyro_motion, until_ns, period_ns);
+            sample_until(gyro, gyro_motion, until_ns, gyro_period_ns);
         }
         if (accel_on) {
-            sample_until(accel, accel_motion, until_ns, period_ns);
+            sample_until(accel, accel_motion, until_ns, accel_period_ns);
         }
         if (packet_ns > now_ns) {
             return;
@@ -90,27 +96,41 @@ void SITL::InvensenseV3::sample_until(Sensor &sensor, const int16_t (&motion)[3]
     }
 }
 
-// time between samples of a sensor that is on
-uint32_t SITL::InvensenseV3::sample_period_ns()
+// time between samples in low noise mode for a value of GYRO_CONFIG0 or
+// ACCEL_CONFIG0, which have the same ODR codes
+uint32_t SITL::InvensenseV3::sample_period_ns(uint8_t config)
 {
-    const uint8_t gyro_config = get_register(InvensenseV3DevReg::GYRO_CONFIG0);
-    const uint8_t accel_config = get_register(InvensenseV3DevReg::ACCEL_CONFIG0);
-    if (gyro_config != accel_config) {
-        AP_HAL::panic("InvensenseV3: different gyro (0x%02x) and accel (0x%02x) settings are not modelled",
-                      (unsigned)gyro_config, (unsigned)accel_config);
+    if ((config & 0xF0) != 0) {
+        AP_HAL::panic("InvensenseV3: range setting 0x%02x is not modelled", (unsigned)config);
     }
-    switch (gyro_config) {
-    // the rates the driver uses, at full scale range
+    switch (config) {
+    case 0x01:
+        return 31250;     // 32 kHz
+    case 0x02:
+        return 62500;     // 16 kHz
     case 0x03:
-        return 125000;   // 8 kHz
+        return 125000;    // 8 kHz
     case 0x04:
-        return 250000;   // 4 kHz
+        return 250000;    // 4 kHz
     case 0x05:
-        return 500000;   // 2 kHz
+        return 500000;    // 2 kHz
     case 0x06:
-        return 1000000;  // 1 kHz
+        return 1000000;   // 1 kHz
+    case 0x07:
+        return 5000000;   // 200 Hz
+    case 0x08:
+        return 10000000;  // 100 Hz
+    case 0x09:
+        return 20000000;  // 50 Hz
+    case 0x0A:
+        return 40000000;  // 25 Hz
+    case 0x0B:
+        return 80000000;  // 12.5 Hz
+    case 0x0F:
+        return 2000000;   // 500 Hz
     }
-    AP_HAL::panic("InvensenseV3: ODR and range setting 0x%02x is not modelled", (unsigned)gyro_config);
+    // reserved, or only for the accel in low power mode
+    AP_HAL::panic("InvensenseV3: ODR setting 0x%02x is not modelled", (unsigned)config);
 }
 
 bool SITL::InvensenseV3::fifo_stores_samples()
@@ -151,9 +171,12 @@ void SITL::InvensenseV3::rdwr_store_register_value(uint8_t reg, uint8_t value)
         break;
     }
     case InvensenseV3DevReg::GYRO_CONFIG0:
-    case InvensenseV3DevReg::ACCEL_CONFIG0:
         if (value != get_register(reg)) {
             start_sensor(gyro);
+        }
+        break;
+    case InvensenseV3DevReg::ACCEL_CONFIG0:
+        if (value != get_register(reg)) {
             start_sensor(accel);
         }
         break;

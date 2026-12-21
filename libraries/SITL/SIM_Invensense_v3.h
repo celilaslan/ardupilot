@@ -110,11 +110,11 @@ private:
     // put all samples up to the current time into the FIFO, as set by
     // the power mode, ODR and FIFO registers
     void take_samples();
-    uint32_t sample_period_ns();
+    static uint32_t sample_period_ns(uint8_t config);
     bool fifo_stores_samples();
 
-    // the gyro and the accel can be on without the other, so each has its
-    // own sample times.  The last sample stays when a sensor is switched
+    // the gyro and the accel can be on without the other and can have
+    // different ODRs, so each has its own sample times.  The last sample stays when a sensor is switched
     // off or the FIFO is emptied
     struct Sensor {
         uint64_t start_us;       // when it was switched on or its ODR was set
