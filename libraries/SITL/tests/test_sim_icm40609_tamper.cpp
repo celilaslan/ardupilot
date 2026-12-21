@@ -151,7 +151,8 @@ protected:
         return value;
     }
 
-    // as the driver does it; samples follow every 1000 us from now on
+    // as the driver does it.  The accel is ready after 10 ms; from then on
+    // there is a packet every 1000 us
     void power_on_1khz() {
         write(REG_FIFO_CONFIG, 0x80);
         write(REG_FIFO_CONFIG1, 0x07);
@@ -373,16 +374,16 @@ TEST_F(ICM40609Tamper, SameValueKeepsPhase)
                "1101, 250, 0, 0x4F, 0x06\n"
                "1101, 250, 0, 0x50, 0x06\n");
     power_on_1khz();
-    run_until(10001);
-    ASSERT_EQ(sample_count(), 10U);
-    uint8_t packets[10*16];
+    run_until(20001);
+    ASSERT_EQ(sample_count(), 11U);
+    uint8_t packets[11*16];
     read(REG_FIFO_DATA, packets, sizeof(packets));
-    for (uint8_t i=0; i<10; i++) {
+    for (uint8_t i=0; i<11; i++) {
         const uint16_t timestamp = packets[i*16 + 14] | packets[i*16 + 15] << 8;
-        EXPECT_EQ(timestamp, 1001 + i*1000);
+        EXPECT_EQ(timestamp, 10001 + i*1000);
     }
-    // each of the three was written at every step from 1251 to 10001
-    EXPECT_EQ(log_lines().size(), 3*36U);
+    // each of the three was written at every step from 1251 to 20001
+    EXPECT_EQ(log_lines().size(), 3*76U);
 }
 
 // a sample that is due at the time of the write is still taken the old way,
@@ -391,15 +392,15 @@ TEST_F(ICM40609Tamper, SampleBeforeWrite)
 {
     for (const bool driver_active : { false, true }) {
         set_clock(1);
-        start_with("3001, 0, 1, 0x4E, 0x00\n");
+        start_with("13001, 0, 1, 0x4E, 0x00\n");
         power_on_1khz();
-        while (now_us < 6001) {
+        while (now_us < 16001) {
             step();
             if (driver_active) {
-                EXPECT_EQ(read(REG_PWR_MGMT0), now_us < 3001 ? 0x0F : 0x00) << "at " << now_us;
+                EXPECT_EQ(read(REG_PWR_MGMT0), now_us < 13001 ? 0x0F : 0x00) << "at " << now_us;
             }
         }
-        EXPECT_EQ(sample_count(), 3U) << "driver active: " << driver_active;
+        EXPECT_EQ(sample_count(), 4U) << "driver active: " << driver_active;
     }
 }
 

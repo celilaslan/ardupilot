@@ -160,6 +160,9 @@ protected:
     static const uint8_t ODR_2KHZ = 0x05;
     static const uint8_t ODR_1KHZ = 0x06;
     static const uint8_t PACKET_LEN = 16;
+    // typical values, sections 3.1 and 3.2
+    static const uint32_t GYRO_STARTUP_US = 30000;
+    static const uint32_t ACCEL_STARTUP_US = 10000;
 
     void SetUp() override {
         ICM40609SPI::SetUp();
@@ -194,10 +197,15 @@ protected:
         return count[0] | count[1] << 8;
     }
 
+    // switch both sensors on and wait for the slower one, the gyro.  A
+    // sample falls on the end of that time, so the next ones follow it at
+    // the ODR, with an empty FIFO
     void power_on(uint8_t odr) {
         write(REG_GYRO_CONFIG0, odr);
         write(REG_ACCEL_CONFIG0, odr);
         write(REG_PWR_MGMT0, 0x0F);      // gyro and accel in low noise mode
+        run_for(GYRO_STARTUP_US);
+        write(REG_SIGNAL_PATH_RESET, FIFO_FLUSH);
         power_on_us = now_us;
     }
 
@@ -238,7 +246,7 @@ protected:
         memcpy(packets, &buf[1], n*PACKET_LEN);
     }
 
-    // check all bytes of the packet sampled this long after power on, at
+    // check all bytes of the packet sampled this long after power_on(), at
     // a 1 kHz ODR
     void expect_packet(const uint8_t *packet, uint32_t ms) {
         uint8_t expected[PACKET_LEN];
@@ -258,7 +266,7 @@ protected:
     }
 
     static uint64_t now_us;
-    uint64_t power_on_us = 0;
+    uint64_t power_on_us = 0;         // when both sensors were ready
     uint32_t motion_step_us = 1000;   // how long the motion stays the same
 
     // a different value for each axis and each step of the motion
@@ -366,8 +374,11 @@ TEST_F(ICM40609Samples, NoBacklogAfterPowerDown)
     write(REG_PWR_MGMT0, 0x00);
     run_for(50000);
     EXPECT_EQ(sample_count(), 5U);
-    power_on(ODR_1KHZ);
-    run_for(3000);
+    // the first new one is there when the accel is ready
+    write(REG_PWR_MGMT0, 0x0F);
+    run_for(ACCEL_STARTUP_US - 250);
+    EXPECT_EQ(sample_count(), 5U);
+    run_for(2250);
     EXPECT_EQ(sample_count(), 8U);
 }
 
@@ -506,8 +517,13 @@ TEST_F(ICM40609Samples, StopsWhenFull)
   to a FIFO that still holds packets.  Assumed here:
    - packets stay readable after the sensors are off
    - a sensor keeps its sample times when only the other one is changed
-   - a sensor that is switched on has its first sample one period later
-   - a new ODR starts the sample times of its sensor again
+   - a sensor that is switched on starts its sample times at once, but gives
+     no samples until it is ready: the accel after 10 ms, the gyro after
+     30 ms.  These are typical values, and for the gyro only the time until
+     its drive is ready is known (sections 3.1 and 3.2)
+   - a sensor that is switched off before it is ready starts all over
+   - until the faster sensor is ready, packets come at the rate of the other
+   - a new ODR starts the sample times of its sensor again, but no start-up
    - a new range applies from the next sample on, without moving it
  */
 class ICM40609Changes : public ICM40609Samples {
@@ -663,19 +679,20 @@ TEST_F(ICM40609Changes, GyroOffAfterFifoDrain)
     }
 }
 
-// a gyro that is switched on at 15.25 has its samples at 16.25, 17.25 and so
-// on.  The accel and the packets stay at the full milliseconds, so each
-// packet has the gyro sample from 0.75 ms before
+// a gyro that is switched on at 15.25 is ready at 45.25 and has its samples
+// at 45.25, 46.25 and so on.  The accel and the packets go on at the full
+// milliseconds all the time, so each packet has the gyro sample from 0.75 ms
+// before.  Until then it has the last one from before the gyro was off
 TEST_F(ICM40609Changes, GyroOnAgain)
 {
     run_to(5250);
     write(REG_PWR_MGMT0, 0x03);
     run_to(15250);
     write(REG_PWR_MGMT0, 0x0F);
-    run_to(20000);
-    ASSERT_EQ(sample_count(), 20U);
-    for (uint8_t ms=1; ms<=20; ms++) {
-        expect_packet_at(read_packet(), ms, ms, ms <= 16 ? MIN(ms, 5) : ms - 0.75);
+    run_to(50000);
+    ASSERT_EQ(sample_count(), 50U);
+    for (uint8_t ms=1; ms<=50; ms++) {
+        expect_packet_at(read_packet(), ms, ms, ms <= 45 ? MIN(ms, 5) : ms - 0.75);
     }
     // the same long after
     run_to(115000);
@@ -687,18 +704,18 @@ TEST_F(ICM40609Changes, GyroOnAgain)
     }
 }
 
-// the same for the accel.  Now the gyro is the one that kept going, and the
-// packets stay with it
+// the same for the accel, which is ready at 25.25.  Now the gyro is the one
+// that kept going, and the packets stay with it
 TEST_F(ICM40609Changes, AccelOnAgain)
 {
     run_to(5250);
     write(REG_PWR_MGMT0, 0x0C);
     run_to(15250);
     write(REG_PWR_MGMT0, 0x0F);
-    run_to(20000);
-    ASSERT_EQ(sample_count(), 20U);
-    for (uint8_t ms=1; ms<=20; ms++) {
-        expect_packet_at(read_packet(), ms, ms <= 16 ? MIN(ms, 5) : ms - 0.75, ms);
+    run_to(30000);
+    ASSERT_EQ(sample_count(), 30U);
+    for (uint8_t ms=1; ms<=30; ms++) {
+        expect_packet_at(read_packet(), ms, ms <= 25 ? MIN(ms, 5) : ms - 0.75, ms);
     }
     run_to(115000);
     flush();
@@ -707,6 +724,203 @@ TEST_F(ICM40609Changes, AccelOnAgain)
     for (uint8_t ms=116; ms<=120; ms++) {
         expect_packet_at(read_packet(), ms, ms - 0.75, ms);
     }
+}
+
+// no packets until the accel is ready.  Then the packets keep its sample
+// times, also when the gyro is ready
+TEST_F(ICM40609Changes, BothOnAgain)
+{
+    run_to(5250);
+    write(REG_PWR_MGMT0, 0x00);
+    run_to(10250);
+    write(REG_PWR_MGMT0, 0x0F);
+    run_to(20000);
+    ASSERT_EQ(sample_count(), 5U);
+    for (uint8_t ms=1; ms<=5; ms++) {
+        expect_packet_at(read_packet(), ms, ms, ms);
+    }
+    run_to(45000);
+    ASSERT_EQ(sample_count(), 25U);
+    for (uint8_t i=0; i<25; i++) {
+        const float ms = 20.25 + i;
+        expect_packet_at(read_packet(), ms, ms, ms < 40 ? 5 : ms);
+    }
+}
+
+// one sensor alone, with nothing in the FIFO before it is ready
+TEST_F(ICM40609Changes, OneOnAgain)
+{
+    const struct {
+        uint8_t power;
+        uint32_t startup_us;
+    } sensors[] {
+        { 0x03, ACCEL_STARTUP_US },
+        { 0x0C, GYRO_STARTUP_US },
+    };
+    for (const auto &sensor : sensors) {
+        write(REG_PWR_MGMT0, 0x00);
+        run_for(1000);
+        set_time_zero();
+        write(REG_PWR_MGMT0, sensor.power);
+        run_to(sensor.startup_us - 250);
+        EXPECT_EQ(sample_count(), 0U) << "power mode " << unsigned(sensor.power);
+        run_to(sensor.startup_us + 2000);
+        EXPECT_EQ(sample_count(), 3U) << "power mode " << unsigned(sensor.power);
+    }
+}
+
+// the first sample is the first one of the sample times that does not come
+// before the sensor is ready.  At 50 Hz those are 20, 40 and so on
+TEST_F(ICM40609Changes, SlowOdrOnAgain)
+{
+    write(REG_PWR_MGMT0, 0x00);
+    write(REG_GYRO_CONFIG0, 0x09);
+    write(REG_ACCEL_CONFIG0, 0x09);
+    run_to(250);
+    write(REG_PWR_MGMT0, 0x0F);
+    run_to(65000);
+    ASSERT_EQ(sample_count(), 3U);
+    expect_packet_at(read_packet(), 20.25, 20.25, 0);
+    expect_packet_at(read_packet(), 40.25, 40.25, 40.25);
+    expect_packet_at(read_packet(), 60.25, 60.25, 60.25);
+}
+
+// a gyro that is switched off before it is ready needs the full time again,
+// from 25.25 on
+TEST_F(ICM40609Changes, GyroOffBeforeReady)
+{
+    run_to(5250);
+    write(REG_PWR_MGMT0, 0x03);
+    run_to(10250);
+    write(REG_PWR_MGMT0, 0x0F);
+    run_to(20250);
+    write(REG_PWR_MGMT0, 0x03);
+    run_to(25250);
+    write(REG_PWR_MGMT0, 0x0F);
+    run_to(60000);
+    ASSERT_EQ(sample_count(), 60U);
+    for (uint8_t ms=1; ms<=60; ms++) {
+        expect_packet_at(read_packet(), ms, ms, ms <= 55 ? MIN(ms, 5) : ms - 0.75);
+    }
+}
+
+TEST_F(ICM40609Changes, AccelOffBeforeReady)
+{
+    run_to(5250);
+    write(REG_PWR_MGMT0, 0x0C);
+    run_to(10250);
+    write(REG_PWR_MGMT0, 0x0F);
+    run_to(15250);
+    write(REG_PWR_MGMT0, 0x0C);
+    run_to(17250);
+    write(REG_PWR_MGMT0, 0x0F);
+    run_to(32000);
+    ASSERT_EQ(sample_count(), 32U);
+    for (uint8_t ms=1; ms<=32; ms++) {
+        expect_packet_at(read_packet(), ms, ms <= 27 ? MIN(ms, 5) : ms - 0.75, ms);
+    }
+}
+
+// the same power mode again, and the other sensor off and on, do not change
+// when the gyro is ready.  It is switched on at 10.25
+TEST_F(ICM40609Changes, PowerWritesBeforeReady)
+{
+    run_to(5250);
+    write(REG_PWR_MGMT0, 0x03);
+    run_to(10250);
+    write(REG_PWR_MGMT0, 0x0F);
+    run_to(15500);
+    write(REG_PWR_MGMT0, 0x0F);
+    run_to(20500);
+    write(REG_PWR_MGMT0, 0x0C);
+    run_to(25500);
+    write(REG_PWR_MGMT0, 0x0F);
+    run_to(30000);
+    ASSERT_EQ(sample_count(), 20U);
+    for (uint8_t ms=1; ms<=20; ms++) {
+        expect_packet_at(read_packet(), ms, ms, MIN(ms, 5));
+    }
+    // now the accel is ready at 35.5 and the gyro at 40.25, and the packets
+    // stay with the accel, which was ready first
+    run_to(45000);
+    ASSERT_EQ(sample_count(), 10U);
+    for (uint8_t i=0; i<10; i++) {
+        const float ms = 35.5 + i;
+        expect_packet_at(read_packet(), ms, ms, ms < 40.25 ? 5 : ms - 0.25);
+    }
+}
+
+// a new ODR before the gyro is ready starts its sample times again, but not
+// its start-up.  With 200 Hz from 22.5 on they are 27.5, 32.5, 37.5 and 42.5,
+// and it is ready at 40.25
+TEST_F(ICM40609Changes, OdrBeforeReady)
+{
+    run_to(5250);
+    write(REG_PWR_MGMT0, 0x03);
+    run_to(10250);
+    write(REG_PWR_MGMT0, 0x0F);
+    run_to(22500);
+    write(REG_GYRO_CONFIG0, ODR_200HZ);
+    run_to(50000);
+    ASSERT_EQ(sample_count(), 50U);
+    for (uint8_t ms=1; ms<=50; ms++) {
+        expect_packet_at(read_packet(), ms, ms, ms <= 42 ? MIN(ms, 5) : ms <= 47 ? 42.5 : 47.5);
+    }
+}
+
+// neither does a new range.  The sample that is repeated keeps the old one
+TEST_F(ICM40609Changes, RangeBeforeReady)
+{
+    run_to(5250);
+    write(REG_PWR_MGMT0, 0x03);
+    run_to(10250);
+    write(REG_PWR_MGMT0, 0x0F);
+    run_to(22500);
+    write(REG_GYRO_CONFIG0, 0x26);
+    run_to(45000);
+    ASSERT_EQ(sample_count(), 45U);
+    for (uint8_t ms=1; ms<=45; ms++) {
+        expect_packet_at(read_packet(), ms, ms, ms <= 40 ? MIN(ms, 5) : ms - 0.75, 1, ms <= 40 ? 1 : 2);
+    }
+}
+
+// a gyro with a higher ODR than the accel takes over the packets when it is
+// ready, at 40.25.  Until then the accel goes on as before
+TEST_F(ICM40609Changes, FasterGyroOnAgain)
+{
+    run_to(5250);
+    write(REG_PWR_MGMT0, 0x03);
+    write(REG_GYRO_CONFIG0, ODR_2KHZ);
+    run_to(10250);
+    write(REG_PWR_MGMT0, 0x0F);
+    run_to(42000);
+    ASSERT_EQ(sample_count(), 44U);
+    for (uint8_t ms=1; ms<=40; ms++) {
+        expect_packet_at(read_packet(), ms, ms, MIN(ms, 5));
+    }
+    expect_packet_at(read_packet(), 40.25, 40, 40.25);
+    expect_packet_at(read_packet(), 40.75, 40, 40.75);
+    expect_packet_at(read_packet(), 41.25, 41, 41.25);
+    expect_packet_at(read_packet(), 41.75, 41, 41.75);
+}
+
+// the same for the accel, ready at 20.25
+TEST_F(ICM40609Changes, FasterAccelOnAgain)
+{
+    run_to(5250);
+    write(REG_PWR_MGMT0, 0x0C);
+    write(REG_ACCEL_CONFIG0, ODR_2KHZ);
+    run_to(10250);
+    write(REG_PWR_MGMT0, 0x0F);
+    run_to(22000);
+    ASSERT_EQ(sample_count(), 24U);
+    for (uint8_t ms=1; ms<=20; ms++) {
+        expect_packet_at(read_packet(), ms, MIN(ms, 5), ms);
+    }
+    expect_packet_at(read_packet(), 20.25, 20.25, 20);
+    expect_packet_at(read_packet(), 20.75, 20.75, 20);
+    expect_packet_at(read_packet(), 21.25, 21.25, 21);
+    expect_packet_at(read_packet(), 21.75, 21.75, 21);
 }
 
 // the two registers are written one after the other at the same time, so
@@ -1020,6 +1234,37 @@ TEST_F(ICM40609Changes, RangeOfAccelThatIsOff)
     for (uint8_t ms=1; ms<=10; ms++) {
         expect_packet_at(read_packet(), ms, MIN(ms, 5), ms);
     }
+}
+
+// a sensor that has not been on since the reset has no last sample.  Its
+// data are zero until it is ready (section 13.27).  This uses the I2C
+// instance, which no other test switches on, and leaves it off again
+TEST_F(ICM40609Changes, FirstStartGivesZeros)
+{
+    auto *i2c_dev = hal.i2c_mgr->get_device_ptr(1, 1);
+    ASSERT_NE(i2c_dev, nullptr);
+    i2c_dev->get_semaphore()->take_blocking();
+    EXPECT_TRUE(i2c_dev->write_register(REG_FIFO_CONFIG, 0x80));
+    EXPECT_TRUE(i2c_dev->write_register(REG_FIFO_CONFIG1, 0x07));
+    EXPECT_TRUE(i2c_dev->write_register(REG_INTF_CONFIG0, 0xC0));
+    EXPECT_TRUE(i2c_dev->write_register(REG_GYRO_CONFIG0, ODR_1KHZ));
+    EXPECT_TRUE(i2c_dev->write_register(REG_ACCEL_CONFIG0, ODR_1KHZ));
+    EXPECT_TRUE(i2c_dev->write_register(REG_PWR_MGMT0, 0x0F));
+    set_time_zero();
+    run_to(32000);
+    for (uint8_t ms=10; ms<=32; ms++) {
+        Packet packet {};
+        EXPECT_TRUE(i2c_dev->read_registers(REG_FIFO_DATA, (uint8_t*)&packet, sizeof(packet)));
+        EXPECT_EQ(packet.timestamp, uint16_t(zero_us + ms*1000));
+        for (uint8_t axis=0; axis<3; axis++) {
+            EXPECT_EQ(packet.accel[axis], raw_at(axis, ms)) << "packet at " << unsigned(ms);
+            EXPECT_EQ(packet.gyro[axis], ms < 30 ? 0 : raw_at(3 + axis, ms)) << "packet at " << unsigned(ms);
+        }
+    }
+    EXPECT_TRUE(i2c_dev->write_register(REG_PWR_MGMT0, 0x00));
+    EXPECT_TRUE(i2c_dev->write_register(REG_SIGNAL_PATH_RESET, FIFO_FLUSH));
+    i2c_dev->get_semaphore()->give();
+    delete i2c_dev;
 }
 
 #endif  // AP_SIM_ICM40609_ENABLED

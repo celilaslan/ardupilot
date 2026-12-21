@@ -115,18 +115,26 @@ private:
     bool fifo_stores_samples();
 
     // the gyro and the accel can be on without the other and can have
-    // different ODRs, so each has its own sample times.  The last sample stays when a sensor is switched
-    // off or the FIFO is emptied
+    // different ODRs, so each has its own sample times.  The last sample
+    // stays when a sensor is switched off or the FIFO is emptied
     struct Sensor {
         uint64_t start_us;       // when it was switched on or its ODR was set
         uint64_t samples_made;   // since then
+        uint64_t ready_us;       // no valid samples before this
         int16_t last_sample[3];
     };
     Sensor gyro;
     Sensor accel;
     static bool gyro_is_on(uint8_t power) { return (power & 0x0C) == 0x0C; }
     static bool accel_is_on(uint8_t power) { return (power & 0x03) == 0x03; }
-    static void start_sensor(Sensor &sensor);
+    // typical values of the ICM-40609-D, not guaranteed (DS-000330 sections
+    // 3.1 and 3.2).  That of the gyro is the time until its drive is ready;
+    // that valid samples follow at once is an assumption
+    static const uint32_t gyro_startup_us = 30000;
+    static const uint32_t accel_startup_us = 10000;
+    static void switch_on(Sensor &sensor, uint32_t startup_us);
+    static void start_sample_times(Sensor &sensor);
+    static uint64_t next_sample_ns(const Sensor &sensor, uint32_t period_ns);
     static void sample_until(Sensor &sensor, const int16_t (&motion)[3], uint64_t time_ns, uint32_t period_ns);
 
     void add_fifo(const char *name, uint8_t reg, I2CRegisters::RegMode mode);

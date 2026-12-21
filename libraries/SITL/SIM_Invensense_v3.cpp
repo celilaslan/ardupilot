@@ -58,17 +58,26 @@ void SITL::InvensenseV3::take_samples()
     // or at the same ODR the one that has kept its sample times for longer.
     // The other adds its last sample, whether it is new or not: that is what
     // FIFO_HOLD_LAST_DATA_EN in INTF_CONFIG0 is for
-    const bool gyro_leads = gyro_on &&
-                            (!accel_on ||
-                             gyro_period_ns < accel_period_ns ||
-                             (gyro_period_ns == accel_period_ns && gyro.start_us < accel.start_us));
-    const Sensor &leader = gyro_leads ? gyro : accel;
-    const uint32_t leader_period_ns = gyro_leads ? gyro_period_ns : accel_period_ns;
+    const bool gyro_is_faster = gyro_period_ns < accel_period_ns ||
+                                (gyro_period_ns == accel_period_ns &&
+                                 MAX(gyro.start_us, gyro.ready_us) < MAX(accel.start_us, accel.ready_us));
 
     // an ODR above the simulation rate gives several samples per step.
     // They all carry the motion of this step, there is nothing between
     while (true) {
-        const uint64_t packet_ns = leader.start_us * 1000 + (leader.samples_made + 1) * leader_period_ns;
+        const uint64_t gyro_ns = gyro_on ? next_sample_ns(gyro, gyro_period_ns) : UINT64_MAX;
+        const uint64_t accel_ns = accel_on ? next_sample_ns(accel, accel_period_ns) : UINT64_MAX;
+        uint64_t packet_ns;
+        if (gyro_on && accel_on) {
+            // until the faster one is ready the packets come with the other
+            if (gyro_is_faster) {
+                packet_ns = accel_ns < gyro.ready_us * 1000 ? accel_ns : gyro_ns;
+            } else {
+                packet_ns = gyro_ns < accel.ready_us * 1000 ? gyro_ns : accel_ns;
+            }
+        } else {
+            packet_ns = MIN(gyro_ns, accel_ns);
+        }
         const uint64_t until_ns = MIN(packet_ns, now_ns);
         if (gyro_on) {
             sample_until(gyro, gyro_motion, until_ns, gyro_period_ns);
@@ -94,19 +103,37 @@ void SITL::InvensenseV3::take_samples()
     }
 }
 
-void SITL::InvensenseV3::start_sensor(Sensor &sensor)
+void SITL::InvensenseV3::switch_on(Sensor &sensor, uint32_t startup_us)
+{
+    start_sample_times(sensor);
+    sensor.ready_us = sensor.start_us + startup_us;
+}
+
+void SITL::InvensenseV3::start_sample_times(Sensor &sensor)
 {
     sensor.start_us = AP_HAL::micros64();
     sensor.samples_made = 0;
 }
 
+// time of the next sample, or of the first valid one while the sensor is
+// not ready
+uint64_t SITL::InvensenseV3::next_sample_ns(const Sensor &sensor, uint32_t period_ns)
+{
+    uint64_t n = sensor.samples_made + 1;
+    if (sensor.ready_us > sensor.start_us) {
+        const uint64_t startup_ns = (sensor.ready_us - sensor.start_us) * 1000;
+        n = MAX(n, (startup_ns + period_ns - 1) / period_ns);
+    }
+    return sensor.start_us * 1000 + n * period_ns;
+}
+
 void SITL::InvensenseV3::sample_until(Sensor &sensor, const int16_t (&motion)[3], uint64_t time_ns, uint32_t period_ns)
 {
-    const uint64_t samples_due = (time_ns - sensor.start_us * 1000) / period_ns;
-    if (samples_due > sensor.samples_made) {
-        sensor.samples_made = samples_due;
-        memcpy(sensor.last_sample, motion, sizeof(sensor.last_sample));
+    if (time_ns < next_sample_ns(sensor, period_ns)) {
+        return;
     }
+    sensor.samples_made = (time_ns - sensor.start_us * 1000) / period_ns;
+    memcpy(sensor.last_sample, motion, sizeof(sensor.last_sample));
 }
 
 // time between samples in low noise mode for a value of GYRO_CONFIG0 or
@@ -174,22 +201,23 @@ void SITL::InvensenseV3::rdwr_store_register_value(uint8_t reg, uint8_t value)
         // a sensor that stays on keeps its sample times
         const uint8_t old_power = get_register(reg);
         if (gyro_is_on(value) && !gyro_is_on(old_power)) {
-            start_sensor(gyro);
+            switch_on(gyro, gyro_startup_us);
         }
         if (accel_is_on(value) && !accel_is_on(old_power)) {
-            start_sensor(accel);
+            switch_on(accel, accel_startup_us);
         }
         break;
     }
     case InvensenseV3DevReg::GYRO_CONFIG0:
-        // a new ODR starts the sample times again, a new range does not
+        // a new ODR starts the sample times again, a new range does not.
+        // Neither changes when the sensor is ready
         if (((value ^ get_register(reg)) & 0x0F) != 0) {
-            start_sensor(gyro);
+            start_sample_times(gyro);
         }
         break;
     case InvensenseV3DevReg::ACCEL_CONFIG0:
         if (((value ^ get_register(reg)) & 0x0F) != 0) {
-            start_sensor(accel);
+            start_sample_times(accel);
         }
         break;
     }
