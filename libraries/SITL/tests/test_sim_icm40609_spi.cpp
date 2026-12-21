@@ -500,14 +500,15 @@ TEST_F(ICM40609Samples, StopsWhenFull)
 }
 
 /*
-  changes of power mode and ODR while the sensor is running, as another
-  master on the bus can make them.  Sections are those of
+  changes of power mode, ODR and range while the sensor is running, as
+  another master on the bus can make them.  Sections are those of
   DS-000330 Rev 1.2.  It leaves open what happens to the sample times and
   to a FIFO that still holds packets.  Assumed here:
    - packets stay readable after the sensors are off
    - a sensor keeps its sample times when only the other one is changed
    - a sensor that is switched on has its first sample one period later
    - a new ODR starts the sample times of its sensor again
+   - a new range applies from the next sample on, without moving it
  */
 class ICM40609Changes : public ICM40609Samples {
 protected:
@@ -570,16 +571,18 @@ protected:
         return raw_value(axis, (zero_us - power_on_us + uint32_t(ms*1000)) / motion_step_us);
     }
 
-    // check when the packet was made and when each sensor was sampled for it
-    void expect_packet_at(const Packet &packet, float ms, float accel_ms, float gyro_ms) {
+    // check when the packet was made and when each sensor was sampled for it.
+    // In a range that is smaller by a factor the data are larger by the same
+    void expect_packet_at(const Packet &packet, float ms, float accel_ms, float gyro_ms,
+                          int16_t accel_factor = 1, int16_t gyro_factor = 1) {
         // accel, gyro and ODR timestamp.  The last two bits mark a change of
         // ODR (section 6.2); the driver ignores them
         EXPECT_EQ(packet.header & 0xFC, 0x68) << "packet at " << ms;
         EXPECT_EQ(packet.timestamp, uint16_t(zero_us + uint32_t(ms*1000))) << "packet at " << ms;
         for (uint8_t axis=0; axis<3; axis++) {
-            EXPECT_EQ(packet.accel[axis], raw_at(axis, accel_ms))
+            EXPECT_EQ(packet.accel[axis] / accel_factor, raw_at(axis, accel_ms))
                 << "packet at " << ms << " accel axis " << unsigned(axis);
-            EXPECT_EQ(packet.gyro[axis], raw_at(3 + axis, gyro_ms))
+            EXPECT_EQ(packet.gyro[axis] / gyro_factor, raw_at(3 + axis, gyro_ms))
                 << "packet at " << ms << " gyro axis " << unsigned(axis);
         }
     }
@@ -855,6 +858,167 @@ TEST_F(ICM40609Changes, RateTable)
             ASSERT_EQ(samples, (now_us - zero_us) * 1000 / rate.period_ns)
                 << "ODR code " << unsigned(rate.odr) << " at " << now_us - zero_us;
         }
+    }
+}
+
+// 1 g in all ranges, section 3.2
+TEST_F(ICM40609Changes, AccelRange)
+{
+    const struct {
+        uint8_t config;
+        int16_t one_g;
+        float full_scale;
+    } ranges[] {
+        { 0x06, 1024, 32 },
+        { 0x26, 2048, 16 },
+        { 0x46, 4096, 8 },
+        { 0x66, 8192, 4 },
+    };
+    for (const auto &range : ranges) {
+        write(REG_ACCEL_CONFIG0, range.config);
+        set_time_zero();
+        run_to(1000);
+        sim.state.xAccel = GRAVITY_MSS;
+        sim.state.yAccel = 0;
+        sim.state.zAccel = -GRAVITY_MSS;
+        ASSERT_EQ(sample_count(), 1U);
+        Packet packet = read_packet();
+        EXPECT_NEAR(packet.accel[0], range.one_g, 1) << "config " << unsigned(range.config);
+        EXPECT_EQ(packet.accel[1], 0);
+        EXPECT_NEAR(packet.accel[2], -range.one_g, 1) << "config " << unsigned(range.config);
+
+        // more than fits stays at the end of the range
+        run_to(2000);
+        sim.state.xAccel = 1.25 * range.full_scale * GRAVITY_MSS;
+        sim.state.yAccel = 1.25 * range.full_scale * GRAVITY_MSS;
+        sim.state.zAccel = -1.25 * range.full_scale * GRAVITY_MSS;
+        ASSERT_EQ(sample_count(), 1U);
+        packet = read_packet();
+        EXPECT_EQ(packet.accel[0], INT16_MAX) << "config " << unsigned(range.config);
+        EXPECT_EQ(packet.accel[1], INT16_MAX) << "config " << unsigned(range.config);
+        EXPECT_EQ(packet.accel[2], INT16_MIN) << "config " << unsigned(range.config);
+    }
+}
+
+// half of the full scale in all ranges, section 3.1
+TEST_F(ICM40609Changes, GyroRange)
+{
+    const struct {
+        uint8_t config;
+        float full_scale;   // deg/s
+        float sensitivity;  // LSB/(deg/s)
+    } ranges[] {
+        { 0x06, 2000,   16.4 },
+        { 0x26, 1000,   32.8 },
+        { 0x46, 500,    65.5 },
+        { 0x66, 250,    131 },
+        { 0x86, 125,    262 },
+        { 0xA6, 62.5,   524.3 },
+        { 0xC6, 31.25,  1048.6 },
+        { 0xE6, 15.625, 2097.2 },
+    };
+    for (const auto &range : ranges) {
+        write(REG_GYRO_CONFIG0, range.config);
+        set_time_zero();
+        run_to(1000);
+        sim.state.rollRate = 0.5 * range.full_scale;
+        sim.state.pitchRate = 0;
+        sim.state.yawRate = -0.5 * range.full_scale;
+        ASSERT_EQ(sample_count(), 1U);
+        Packet packet = read_packet();
+        const float half = 0.5 * range.full_scale * range.sensitivity;
+        // the sensitivities in the datasheet are rounded
+        EXPECT_NEAR(packet.gyro[0], half, 0.002*half) << "config " << unsigned(range.config);
+        EXPECT_EQ(packet.gyro[1], 0);
+        EXPECT_NEAR(packet.gyro[2], -half, 0.002*half) << "config " << unsigned(range.config);
+
+        run_to(2000);
+        sim.state.rollRate = 1.25 * range.full_scale;
+        sim.state.pitchRate = 1.25 * range.full_scale;
+        sim.state.yawRate = -1.25 * range.full_scale;
+        ASSERT_EQ(sample_count(), 1U);
+        packet = read_packet();
+        EXPECT_EQ(packet.gyro[0], INT16_MAX) << "config " << unsigned(range.config);
+        EXPECT_EQ(packet.gyro[1], INT16_MAX) << "config " << unsigned(range.config);
+        EXPECT_EQ(packet.gyro[2], INT16_MIN) << "config " << unsigned(range.config);
+    }
+}
+
+// a new range applies from the next sample on, without moving it, and only
+// to its own sensor
+TEST_F(ICM40609Changes, AccelRangeKeepsTimes)
+{
+    run_to(5250);
+    write(REG_ACCEL_CONFIG0, 0x26);
+    run_to(10000);
+    ASSERT_EQ(sample_count(), 10U);
+    for (uint8_t ms=1; ms<=10; ms++) {
+        expect_packet_at(read_packet(), ms, ms, ms, ms <= 5 ? 1 : 2, 1);
+    }
+}
+
+TEST_F(ICM40609Changes, GyroRangeKeepsTimes)
+{
+    run_to(5250);
+    write(REG_GYRO_CONFIG0, 0x26);
+    run_to(10000);
+    ASSERT_EQ(sample_count(), 10U);
+    for (uint8_t ms=1; ms<=10; ms++) {
+        expect_packet_at(read_packet(), ms, ms, ms, 1, ms <= 5 ? 1 : 2);
+    }
+}
+
+// ODR and range are in the same register.  The gyro is at 200 Hz from 0.25 on
+// and gets a new range at 7.25, between its samples at 5.25 and 10.25.  The
+// sample it repeats until then is still the old one.  At 17.25 both change
+// back in one write
+TEST_F(ICM40609Changes, GyroRangeAtOtherOdr)
+{
+    run_to(250);
+    write(REG_GYRO_CONFIG0, 0x07);
+    run_to(7250);
+    write(REG_GYRO_CONFIG0, 0x27);
+    run_to(17250);
+    write(REG_GYRO_CONFIG0, 0x06);
+    run_to(20000);
+    ASSERT_EQ(sample_count(), 20U);
+    for (uint8_t ms=1; ms<=20; ms++) {
+        const float gyro_ms = ms <= 5 ? 0 : ms <= 10 ? 5.25 : ms <= 15 ? 10.25 : ms <= 18 ? 15.25 : ms - 0.75;
+        const bool new_range = ms > 10 && ms <= 18;
+        expect_packet_at(read_packet(), ms, ms, gyro_ms, 1, new_range ? 2 : 1);
+    }
+}
+
+TEST_F(ICM40609Changes, AccelRangeAtOtherOdr)
+{
+    run_to(250);
+    write(REG_ACCEL_CONFIG0, 0x07);
+    run_to(7250);
+    write(REG_ACCEL_CONFIG0, 0x27);
+    run_to(17250);
+    write(REG_ACCEL_CONFIG0, 0x06);
+    run_to(20000);
+    ASSERT_EQ(sample_count(), 20U);
+    for (uint8_t ms=1; ms<=20; ms++) {
+        const float accel_ms = ms <= 5 ? 0 : ms <= 10 ? 5.25 : ms <= 15 ? 10.25 : ms <= 18 ? 15.25 : ms - 0.75;
+        const bool new_range = ms > 10 && ms <= 18;
+        expect_packet_at(read_packet(), ms, accel_ms, ms, new_range ? 2 : 1, 1);
+    }
+}
+
+// the range of a sensor that is off does not change the sample it repeats,
+// even if it is a reserved code
+TEST_F(ICM40609Changes, RangeOfAccelThatIsOff)
+{
+    run_to(5250);
+    write(REG_PWR_MGMT0, 0x0C);
+    write(REG_ACCEL_CONFIG0, 0x86);
+    run_to(8250);
+    write(REG_ACCEL_CONFIG0, 0x26);
+    run_to(10000);
+    ASSERT_EQ(sample_count(), 10U);
+    for (uint8_t ms=1; ms<=10; ms++) {
+        expect_packet_at(read_packet(), ms, MIN(ms, 5), ms);
     }
 }
 

@@ -78,6 +78,7 @@ public:
 
     int rdwr(I2C::i2c_rdwr_ioctl_data *&data) override;
 
+    // at full scale range
     virtual float accel_scale() const = 0;
     float gyro_scale() const { return (0.0174532f / 16.4f); }
 

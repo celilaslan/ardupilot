@@ -25,21 +25,34 @@ void SITL::InvensenseV3::take_samples()
     if (!gyro_on && !accel_on) {
         return;
     }
-    const uint32_t gyro_period_ns = gyro_on ? sample_period_ns(get_register(InvensenseV3DevReg::GYRO_CONFIG0)) : 0;
-    const uint32_t accel_period_ns = accel_on ? sample_period_ns(get_register(InvensenseV3DevReg::ACCEL_CONFIG0)) : 0;
     const uint64_t now_ns = AP_HAL::micros64() * 1000;
-
     const SIM *sitl = AP::sitl();
-    const int16_t accel_motion[3] {
-        int16_t(sitl->state.xAccel / accel_scale()),
-        int16_t(sitl->state.yAccel / accel_scale()),
-        int16_t(sitl->state.zAccel / accel_scale())
-    };
-    const int16_t gyro_motion[3] {
-        int16_t(radians(sitl->state.rollRate) / gyro_scale()),
-        int16_t(radians(sitl->state.pitchRate) / gyro_scale()),
-        int16_t(radians(sitl->state.yawRate) / gyro_scale())
-    };
+
+    // the configuration of a sensor that is off does not matter.  Each range
+    // is half of the one before; what does not fit stays at its end
+    uint32_t gyro_period_ns = 0;
+    int16_t gyro_motion[3] {};
+    if (gyro_on) {
+        const uint8_t config = get_register(InvensenseV3DevReg::GYRO_CONFIG0);
+        gyro_period_ns = sample_period_ns(config);
+        const float scale = gyro_scale() / (1U << (config >> 5));
+        gyro_motion[0] = float_to_int16(radians(sitl->state.rollRate) / scale);
+        gyro_motion[1] = float_to_int16(radians(sitl->state.pitchRate) / scale);
+        gyro_motion[2] = float_to_int16(radians(sitl->state.yawRate) / scale);
+    }
+    uint32_t accel_period_ns = 0;
+    int16_t accel_motion[3] {};
+    if (accel_on) {
+        const uint8_t config = get_register(InvensenseV3DevReg::ACCEL_CONFIG0);
+        if ((config >> 5) > 3) {
+            AP_HAL::panic("InvensenseV3: accel range setting 0x%02x is reserved", (unsigned)config);
+        }
+        accel_period_ns = sample_period_ns(config);
+        const float scale = accel_scale() / (1U << (config >> 5));
+        accel_motion[0] = float_to_int16(sitl->state.xAccel / scale);
+        accel_motion[1] = float_to_int16(sitl->state.yAccel / scale);
+        accel_motion[2] = float_to_int16(sitl->state.zAccel / scale);
+    }
 
     // a packet comes with each sample of one of the sensors: the faster one,
     // or at the same ODR the one that has kept its sample times for longer.
@@ -100,10 +113,8 @@ void SITL::InvensenseV3::sample_until(Sensor &sensor, const int16_t (&motion)[3]
 // ACCEL_CONFIG0, which have the same ODR codes
 uint32_t SITL::InvensenseV3::sample_period_ns(uint8_t config)
 {
-    if ((config & 0xF0) != 0) {
-        AP_HAL::panic("InvensenseV3: range setting 0x%02x is not modelled", (unsigned)config);
-    }
-    switch (config) {
+    // without the range in bits 7:5
+    switch (config & 0x1F) {
     case 0x01:
         return 31250;     // 32 kHz
     case 0x02:
@@ -171,12 +182,13 @@ void SITL::InvensenseV3::rdwr_store_register_value(uint8_t reg, uint8_t value)
         break;
     }
     case InvensenseV3DevReg::GYRO_CONFIG0:
-        if (value != get_register(reg)) {
+        // a new ODR starts the sample times again, a new range does not
+        if (((value ^ get_register(reg)) & 0x0F) != 0) {
             start_sensor(gyro);
         }
         break;
     case InvensenseV3DevReg::ACCEL_CONFIG0:
-        if (value != get_register(reg)) {
+        if (((value ^ get_register(reg)) & 0x0F) != 0) {
             start_sensor(accel);
         }
         break;
