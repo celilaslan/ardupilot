@@ -45,3 +45,9 @@
 #ifndef AP_INERTIALSENSOR_RST_ENABLED
 #define AP_INERTIALSENSOR_RST_ENABLED 0
 #endif // AP_INERTIALSENSOR_RST_ENABLED
+
+// check the ODR, range and power mode registers of the ICM-40609 while
+// it runs, and restore a value that has changed
+#ifndef AP_INERTIALSENSOR_ICM40609_CONFIG_CHECK_ENABLED
+#define AP_INERTIALSENSOR_ICM40609_CONFIG_CHECK_ENABLED 0
+#endif

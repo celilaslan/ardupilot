@@ -923,13 +923,19 @@ void AP_InertialSensor_Invensensev3::set_filter_and_scaling(void)
     }
     sampling_rate_hz = backend_rate_hz; // sampling rate and backend rate are the same
 
+#if AP_INERTIALSENSOR_ICM40609_CONFIG_CHECK_ENABLED
+    const bool check_config = inv3_type == Invensensev3_Type::ICM40609;
+#else
+    const bool check_config = false;
+#endif
+
     // disable gyro and accel as per 12.9 in the ICM-42688 docs
     register_write(INV3REG_PWR_MGMT0, 0x00);
 
     // setup gyro for backend rate
-    register_write(INV3REG_GYRO_CONFIG0, odr_config);
+    register_write(INV3REG_GYRO_CONFIG0, odr_config, check_config);
     // setup accel for backend rate
-    register_write(INV3REG_ACCEL_CONFIG0, odr_config);
+    register_write(INV3REG_ACCEL_CONFIG0, odr_config, check_config);
 
     // setup anti-alias filters for gyro at 1/4 ODR, notch left at default
     // The defaults for 42605 and 42609 are different to the 42688, make sure AAF and notch are enabled on all
@@ -982,7 +988,7 @@ void AP_InertialSensor_Invensensev3::set_filter_and_scaling(void)
     }
 
     // enable gyro and accel in low-noise modes
-    register_write(INV3REG_PWR_MGMT0, 0x0F);
+    register_write(INV3REG_PWR_MGMT0, 0x0F, check_config);
     hal.scheduler->delay_microseconds(300);
 }
 
